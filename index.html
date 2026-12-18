@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Vynk - Connect Beyond Limits</title>
+
+    <!-- Link CSS file -->
+    <link rel="stylesheet" href="style.css">
+
+    <!-- Google Fonts (non-blocking so slow/offline font CDN never stalls app scripts) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link id="google-fonts-css" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" media="print">
+
+</head>
+
+<body>
+
+    <!-- Authentication Screen (shown when signed out) -->
+    <section class="auth-screen" id="auth-screen">
+        <div class="auth-card">
+            <div class="auth-logo">
+                <h1>Vynk<span>.</span></h1>
+                <p>Connect beyond limits</p>
+            </div>
+
+            <div class="auth-tabs" role="tablist">
+                <button type="button" class="auth-tab active" id="tab-login" data-mode="login">Sign In</button>
+                <button type="button" class="auth-tab" id="tab-register" data-mode="register">Create Account</button>
+            </div>
+
+            <div class="auth-error hidden" id="auth-error" role="alert"></div>
+
+            <!-- Login Form -->
+            <form class="auth-form" id="login-form">
+                <div class="form-field">
+                    <label for="login-identifier">Username or Email</label>
+                    <input type="text" id="login-identifier" placeholder="e.g. temmy or temmy@example.com" required autocomplete="username">
+                </div>
+                <div class="form-field">
+                    <label for="login-password">Password</label>
+                    <input type="password" id="login-password" placeholder="Enter your password" required autocomplete="current-password">
+                </div>
+                <button type="submit" class="auth-submit-btn" id="login-submit-btn">Sign In</button>
+            </form>
+
+            <!-- Register Form -->
+            <form class="auth-form hidden" id="register-form">
+                <div class="form-field">
+                    <label for="register-username">Username</label>
+                    <input type="text" id="register-username" placeholder="Choose a display name" minlength="2" maxlength="32" required autocomplete="username">
+                </div>
+                <div class="form-field">
+                    <label for="register-email">Email</label>
+                    <input type="email" id="register-email" placeholder="you@example.com" required autocomplete="email">
+                </div>
+                <div class="form-field">
+                    <label for="register-password">Password</label>
+                    <input type="password" id="register-password" placeholder="At least 6 characters" minlength="6" required autocomplete="new-password">
+                </div>
+                <button type="submit" class="auth-submit-btn" id="register-submit-btn">Create Account</button>
+            </form>
+        </div>
+    </section>
+
+    <!-- Main Application Container (shown when signed in) -->
+    <div class="app-container hidden" id="app-container">
+
+        <!-- Sidebar -->
+        <aside class="sidebar">
+
+            <!-- Logo -->
+            <div class="logo">
+                <h1>Vynk<span>.</span></h1>
+            </div>
+
+            <!-- Navigation -->
+            <nav class="navigation">
+                <a href="#" class="nav-link active" data-tab="chats" title="Chats">
+                    <span class="nav-icon">💬</span>
+                    <span class="nav-label">Chats</span>
+                </a>
+                <a href="#" class="nav-link" data-tab="status" title="Status updates">
+                    <span class="nav-icon">⭕</span>
+                    <span class="nav-label">Status</span>
+                </a>
+                <a href="#" class="nav-link" data-tab="contacts" title="Contacts">
+                    <span class="nav-icon">👥</span>
+                    <span class="nav-label">Contacts</span>
+                </a>
+                <a href="#" class="nav-link" data-tab="archived" title="Archived">
+                    <span class="nav-icon">🗂️</span>
+                    <span class="nav-label">Archived</span>
+                </a>
+            </nav>
+
+            <!-- User Profile & Sign Out -->
+            <div class="user-profile-box">
+                <div class="user-profile">
+                    <div class="profile-avatar" id="profile-avatar">V</div>
+
+                    <div class="profile-info">
+                        <h3 id="profile-name">User</h3>
+                        <p id="profile-status">Online</p>
+                    </div>
+                </div>
+                <button type="button" class="logout-btn" id="logout-btn" title="Sign out">Sign out</button>
+            </div>
+
+        </aside>
+
+
+        <!-- Chat List Section -->
+        <section class="chat-list">
+
+            <div class="chat-header">
+                <div>
+                    <h2 id="list-heading">Messages</h2>
+                    <span class="demo-badge">Chats · Media · Status</span>
+                </div>
+                <div class="chat-header-actions">
+                    <button type="button" class="notif-btn" id="notifications-btn" title="Toggle notifications">🔔</button>
+                    <button type="button" class="mobile-logout-btn" id="mobile-logout-btn" title="Sign out">⎋</button>
+                    <button type="button" class="new-chat-btn" title="New private or group chat">+</button>
+                </div>
+            </div>
+
+            <!-- Search Bar -->
+            <div class="search-box">
+                <input type="text" placeholder="Search conversations..." aria-label="Search conversations">
+            </div>
+
+            <!-- Mobile Navigation Tabs (shown on small screens) -->
+            <div class="mobile-nav-tabs" role="tablist">
+                <button type="button" class="mobile-nav-tab active" data-tab="chats">Chats</button>
+                <button type="button" class="mobile-nav-tab" data-tab="status">Status</button>
+                <button type="button" class="mobile-nav-tab" data-tab="contacts">Contacts</button>
+                <button type="button" class="mobile-nav-tab" data-tab="archived">Archived</button>
+            </div>
+
+            <!-- Conversation / Status / Contact List -->
+            <div class="conversations" id="conversations-list"></div>
+
+        </section>
+
+
+        <!-- Main Chat Area -->
+        <main class="chat-area">
+
+            <!-- Chat Header -->
+            <header class="chat-area-header">
+
+                <button type="button" class="back-btn" id="back-to-chats-btn" title="Back to conversations">←</button>
+
+                <div class="avatar-wrapper">
+                    <div class="chat-avatar" id="header-avatar">V</div>
+                    <span class="status-dot offline" id="header-status-dot"></span>
+                </div>
+
+                <div class="chat-contact-info">
+                    <div class="chat-contact-title-row">
+                        <h3 id="chat-contact-name">Select a conversation</h3>
+                        <button type="button" class="e2ee-pill hidden" id="e2ee-pill" title="View encryption details">🔒 E2EE</button>
+                    </div>
+                    <p id="chat-contact-status" class="offline">Click + to start a private or group chat</p>
+                </div>
+
+                <div class="chat-actions">
+                    <button type="button" class="header-call-btn hidden" id="voice-call-btn" title="Voice call">📞</button>
+                    <button type="button" class="header-call-btn hidden" id="video-call-btn" title="Video call">📹</button>
+                    <button type="button" class="header-search-btn" title="Search messages in this chat">⌕</button>
+                    <div class="options-menu-wrapper">
+                        <button type="button" class="header-more-btn" id="header-more-btn" title="More options">⋮</button>
+                        <div class="options-dropdown hidden" id="chat-options-menu" role="menu">
+                            <button type="button" class="options-item hidden" id="menu-group-info-btn" role="menuitem">Group info & members</button>
+                            <button type="button" class="options-item" id="menu-archive-btn" role="menuitem">Archive chat</button>
+                        </div>
+                    </div>
+                </div>
+
+            </header>
+
+            <!-- In-Chat Message Search Bar -->
+            <div class="message-search-bar hidden" id="message-search-bar">
+                <div class="message-search-row">
+                    <input
+                        type="text"
+                        id="message-search-input"
+                        placeholder="Search messages in this conversation..."
+                        autocomplete="off"
+                    >
+                    <span class="message-search-status" id="message-search-status"></span>
+                    <button type="button" class="message-search-close" id="close-message-search-btn" title="Close search">×</button>
+                </div>
+                <div class="message-search-results hidden" id="message-search-results"></div>
+            </div>
+
+            <!-- Connection Banner -->
+            <div class="connection-banner hidden" id="connection-banner" role="status" aria-live="polite"></div>
+
+            <!-- Messages -->
+            <div class="messages-container" id="messages-container"></div>
+
+            <!-- Typing Indicator -->
+            <div class="typing-indicator hidden" id="typing-indicator">
+                <span class="typing-text" id="typing-text">Typing</span>
+                <span class="typing-dots"><span></span><span></span><span></span></span>
+            </div>
+
+            <!-- Staged Attachment Preview -->
+            <div class="attachment-preview hidden" id="attachment-preview">
+                <div class="attachment-preview-info">
+                    <span class="attachment-preview-icon" id="attachment-preview-icon">📎</span>
+                    <div class="attachment-preview-meta">
+                        <strong id="attachment-preview-name">file.pdf</strong>
+                        <span id="attachment-preview-size">0 KB</span>
+                    </div>
+                </div>
+                <button type="button" class="attachment-clear-btn" id="clear-attachment-btn" title="Remove attachment">×</button>
+            </div>
+
+            <!-- Voice Note Recording Bar -->
+            <div class="voice-recording-bar hidden" id="voice-recording-bar">
+                <div class="recording-status">
+                    <span class="recording-dot"></span>
+                    <span>Recording voice note</span>
+                    <strong id="recording-timer">0:00</strong>
+                </div>
+                <div class="recording-actions">
+                    <button type="button" class="recording-cancel-btn" id="cancel-recording-btn">Cancel</button>
+                    <button type="button" class="recording-send-btn" id="send-recording-btn">Send Voice</button>
+                </div>
+            </div>
+
+            <!-- AI Assistant Panel -->
+            <div class="ai-assist-panel hidden" id="ai-assist-panel">
+                <div class="ai-assist-header">
+                    <div class="ai-assist-actions">
+                        <button type="button" class="ai-action-chip" id="ai-replies-btn">Smart Replies</button>
+                        <button type="button" class="ai-action-chip" id="ai-summarize-btn">Summarize Chat</button>
+                        <button type="button" class="ai-action-chip" id="ai-rewrite-pro-btn">Polish Draft</button>
+                        <button type="button" class="ai-action-chip" id="ai-rewrite-friendly-btn">Friendly Draft</button>
+                    </div>
+                    <div class="ai-assist-meta">
+                        <span class="ai-provider-badge" id="ai-provider-badge">Vynk AI</span>
+                        <button type="button" class="ai-close-btn" id="close-ai-panel-btn" title="Close AI assistant">×</button>
+                    </div>
+                </div>
+                <div class="ai-assist-output hidden" id="ai-assist-output"></div>
+            </div>
+
+            <!-- Message Input -->
+            <footer class="message-input-area">
+
+                <input
+                    type="file"
+                    id="file-input"
+                    class="hidden"
+                    accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx,.txt,.zip"
+                >
+
+                <button type="button" class="attachment-btn" id="attachment-btn" title="Attach photo, video, audio, or document">+</button>
+
+                <button type="button" class="ai-btn" id="ai-assist-btn" title="Vynk AI Assist (replies, summary, rewrite)">✨</button>
+
+                <input
+                    type="text"
+                    placeholder="Type a message..."
+                    class="message-input"
+                    maxlength="2000"
+                    aria-label="Message input"
+                >
+
+                <button type="button" class="voice-btn" id="voice-record-btn" title="Record voice note">🎤</button>
+
+                <button type="button" class="send-btn" title="Send message">➤</button>
+
+            </footer>
+
+        </main>
+
+    </div>
+
+    <!-- New Conversation / Group Modal -->
+    <div class="modal-overlay hidden" id="new-chat-modal" role="dialog" aria-modal="true" aria-labelledby="new-chat-modal-title">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3 id="new-chat-modal-title">New Conversation</h3>
+                <button type="button" class="modal-close-btn" id="close-new-chat-modal" aria-label="Close">×</button>
+            </div>
+
+            <div class="modal-tabs" role="tablist">
+                <button type="button" class="modal-tab active" id="modal-tab-direct" data-chat-mode="direct">Private Chat</button>
+                <button type="button" class="modal-tab" id="modal-tab-group" data-chat-mode="group">New Group</button>
+            </div>
+
+            <!-- Direct Chat Panel -->
+            <div id="direct-chat-panel">
+                <p class="modal-subtitle">
+                    Pick a registered user below or enter their username/email to open a private chat.
+                </p>
+                <div class="users-directory" id="users-directory"></div>
+                <form class="profile-form" id="new-chat-form">
+                    <input
+                        type="text"
+                        id="new-chat-username-input"
+                        placeholder="Enter username or email..."
+                        maxlength="255"
+                        autocomplete="off"
+                    >
+                    <button type="submit">Start Chat</button>
+                </form>
+            </div>
+
+            <!-- New Group Panel -->
+            <form id="new-group-form" class="hidden">
+                <p class="modal-subtitle">
+                    Name your group and choose participants to start a persistent group conversation.
+                </p>
+                <div class="form-field group-name-field">
+                    <label for="group-name-input">Group Name</label>
+                    <input
+                        type="text"
+                        id="group-name-input"
+                        placeholder="e.g. Project Vynk Team"
+                        minlength="2"
+                        maxlength="60"
+                        required
+                        autocomplete="off"
+                    >
+                </div>
+                <div class="users-directory" id="group-members-directory"></div>
+                <button type="submit" class="auth-submit-btn" id="create-group-submit-btn">Create Group</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- Group Info & Members Modal -->
+    <div class="modal-overlay hidden" id="group-info-modal" role="dialog" aria-modal="true" aria-labelledby="group-info-title">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3 id="group-info-title">Group Members</h3>
+                <button type="button" class="modal-close-btn" id="close-group-info-modal" aria-label="Close">×</button>
+            </div>
+            <p class="modal-subtitle" id="group-info-subtitle"></p>
+            <div class="users-directory" id="group-members-list"></div>
+            <form class="profile-form" id="add-member-form">
+                <input
+                    type="text"
+                    id="add-member-input"
+                    placeholder="Add member by username or email..."
+                    maxlength="255"
+                    autocomplete="off"
+                >
+                <button type="submit">Add</button>
+            </form>
+            <button type="button" class="leave-group-btn" id="leave-group-btn">Leave Group</button>
+        </div>
+    </div>
+
+    <!-- Create Status Modal -->
+    <div class="modal-overlay hidden" id="create-status-modal" role="dialog" aria-modal="true" aria-labelledby="create-status-title">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3 id="create-status-title">Post a 24h Status Update</h3>
+                <button type="button" class="modal-close-btn" id="close-create-status-modal" aria-label="Close">×</button>
+            </div>
+            <form id="create-status-form" class="auth-form">
+                <div class="form-field">
+                    <label for="status-text-input">Status Text or Caption</label>
+                    <textarea id="status-text-input" rows="3" maxlength="500" placeholder="Share what you're up to..."></textarea>
+                </div>
+                <div class="form-field">
+                    <label>Background Color (for text status)</label>
+                    <div class="color-swatches" id="status-color-swatches">
+                        <button type="button" class="color-swatch active" data-color="#7661e8" style="background:#7661e8"></button>
+                        <button type="button" class="color-swatch" data-color="#27b47e" style="background:#27b47e"></button>
+                        <button type="button" class="color-swatch" data-color="#e11d48" style="background:#e11d48"></button>
+                        <button type="button" class="color-swatch" data-color="#f59e0b" style="background:#f59e0b"></button>
+                        <button type="button" class="color-swatch" data-color="#1e293b" style="background:#1e293b"></button>
+                    </div>
+                </div>
+                <div class="form-field">
+                    <label for="status-media-input">Optional Photo or Video</label>
+                    <input type="file" id="status-media-input" accept="image/*,video/*">
+                </div>
+                <button type="submit" class="auth-submit-btn" id="post-status-submit-btn">Post Status</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- View Status Modal -->
+    <div class="modal-overlay hidden" id="view-status-modal" role="dialog" aria-modal="true" aria-labelledby="view-status-author">
+        <div class="status-viewer-card">
+            <div class="status-viewer-header">
+                <div>
+                    <h3 id="view-status-author">User</h3>
+                    <span id="view-status-time">Just now</span>
+                </div>
+                <div class="status-viewer-actions">
+                    <button type="button" class="status-delete-btn hidden" id="delete-status-btn">Delete</button>
+                    <button type="button" class="modal-close-btn" id="close-view-status-modal" aria-label="Close">×</button>
+                </div>
+            </div>
+            <div class="status-viewer-body" id="status-viewer-body"></div>
+            <div class="status-viewer-footer" id="status-viewer-footer"></div>
+        </div>
+    </div>
+
+    <!-- Incoming Call Modal -->
+    <div class="modal-overlay hidden" id="incoming-call-modal" role="dialog" aria-modal="true" aria-labelledby="incoming-caller-name">
+        <div class="incoming-call-card">
+            <div class="incoming-call-avatar" id="incoming-caller-avatar">V</div>
+            <h3 id="incoming-caller-name">Incoming Call</h3>
+            <p id="incoming-call-type">Video call...</p>
+            <div class="incoming-call-actions">
+                <button type="button" class="call-decline-btn" id="decline-call-btn">Decline</button>
+                <button type="button" class="call-accept-btn" id="accept-call-btn">Accept</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Active Voice / Video Call Modal -->
+    <div class="modal-overlay hidden" id="active-call-modal" role="dialog" aria-modal="true" aria-labelledby="call-peer-name">
+        <div class="active-call-card">
+            <div class="call-top-bar">
+                <div>
+                    <h3 id="call-peer-name">User</h3>
+                    <span id="call-status-text">Calling...</span>
+                </div>
+                <span class="call-timer" id="call-timer">00:00</span>
+            </div>
+
+            <div class="call-stage">
+                <video id="remote-video" autoplay playsinline></video>
+                <div class="call-audio-placeholder hidden" id="call-audio-placeholder">
+                    <div class="call-avatar-lg" id="call-avatar-lg">V</div>
+                    <p id="call-audio-label">Voice Call</p>
+                </div>
+                <video id="local-video" autoplay muted playsinline></video>
+            </div>
+
+            <div class="call-controls">
+                <button type="button" class="call-ctrl-btn" id="toggle-mic-btn" title="Mute / Unmute">🎙️</button>
+                <button type="button" class="call-ctrl-btn" id="toggle-cam-btn" title="Camera On / Off">📷</button>
+                <button type="button" class="call-ctrl-btn hangup" id="hangup-call-btn" title="End call">📵</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- E2EE Verification Modal -->
+    <div class="modal-overlay hidden" id="e2ee-modal" role="dialog" aria-modal="true" aria-labelledby="e2ee-modal-title">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3 id="e2ee-modal-title">End-to-End Encryption</h3>
+                <button type="button" class="modal-close-btn" id="close-e2ee-modal" aria-label="Close">×</button>
+            </div>
+            <p class="modal-subtitle" id="e2ee-modal-summary"></p>
+            <div class="fingerprint-list" id="e2ee-fingerprints"></div>
+        </div>
+    </div>
+
+    <!-- Image Lightbox Modal -->
+    <div class="modal-overlay hidden" id="image-lightbox" role="dialog" aria-modal="true" aria-label="Image preview">
+        <div class="lightbox-content">
+            <button type="button" class="lightbox-close-btn" id="close-lightbox-btn" aria-label="Close">×</button>
+            <img id="lightbox-image" src="" alt="Attachment preview">
+        </div>
+    </div>
+
+    <!-- Delete Message Choice Modal -->
+    <div class="modal-overlay hidden" id="delete-message-modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+        <div class="modal-card delete-modal-card">
+            <div class="modal-header">
+                <h3 id="delete-modal-title">Delete message?</h3>
+                <button type="button" class="modal-close-btn" id="close-delete-modal" aria-label="Close">×</button>
+            </div>
+            <p class="modal-subtitle" id="delete-modal-subtitle">Choose how you want to delete this message.</p>
+            <div class="delete-modal-actions">
+                <button type="button" class="delete-choice-btn danger hidden" id="delete-for-everyone-btn">Delete for everyone</button>
+                <button type="button" class="delete-choice-btn secondary" id="delete-for-me-btn">Delete for me</button>
+                <button type="button" class="delete-choice-btn cancel" id="cancel-delete-btn">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast Feedback -->
+    <div class="toast hidden" id="toast" role="alert"></div>
+
+    <!-- Socket.IO Client -->
+    <script src="/socket.io/socket.io.js"></script>
+
+    <!-- Link JavaScript file -->
+    <script src="script.js"></script>
+
+</body>
+</html>

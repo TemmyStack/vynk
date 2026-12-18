@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vynk
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vynk_dev_pg_pass}
+    volumes:
+      - vynk_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d vynk"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  vynk:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      PORT: 3000
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-vynk_dev_pg_pass}@postgres:5432/vynk
+      JWT_SECRET: ${JWT_SECRET:?Set a strong JWT_SECRET (>=16 chars) in .env before starting Docker Compose}
+      JWT_EXPIRES_IN: 7d
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - vynk_uploads:/app/uploads
+
+volumes:
+  vynk_pg_data:
+  vynk_uploads:
