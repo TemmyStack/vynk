@@ -1,6 +1,7 @@
 require("dotenv").config();
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
 const zlib = require("zlib");
@@ -15,27 +16,52 @@ const db = require("./db");
 const { generateAiAssist } = require("./ai");
 
 const PORT = Number(process.env.PORT) || 3000;
-const JWT_SECRET = process.env.JWT_SECRET;
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const JWT_SECRET = process.env.JWT_SECRET || "";
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "7d";
 const MAX_USERNAME_LENGTH = 32;
 const MAX_GROUP_NAME_LENGTH = 60;
 const MAX_MESSAGE_LENGTH = 2000;
 const MAX_STATUS_LENGTH = 500;
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
-const UPLOADS_DIR = path.join(__dirname, "uploads");
+const UPLOADS_DIR = IS_SERVERLESS
+    ? path.join(os.tmpdir(), "vynk-uploads")
+    : path.join(__dirname, "uploads");
 const ALLOWED_REACTIONS = new Set(["👍", "❤️", "😂", "😮", "😢", "🙏"]);
 
-if (!JWT_SECRET || JWT_SECRET.length < 16) {
-    throw new Error("JWT_SECRET environment variable must be set and at least 16 characters.");
-}
-if (
-    process.env.NODE_ENV === "production" &&
-    /change[_-]?this|change[_-]?me/i.test(JWT_SECRET)
-) {
-    throw new Error("JWT_SECRET must not use an example placeholder value in production.");
+function getMissingConfigVars() {
+    const missing = [];
+    if (!db.isDatabaseConfigured()) {
+        missing.push("DATABASE_URL");
+    }
+    if (!JWT_SECRET || JWT_SECRET.length < 16) {
+        missing.push("JWT_SECRET");
+    } else if (
+        (process.env.NODE_ENV === "production" || IS_SERVERLESS) &&
+        /change[_-]?this|change[_-]?me/i.test(JWT_SECRET)
+    ) {
+        missing.push("JWT_SECRET (placeholder rejected in production)");
+    }
+    return missing;
 }
 
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+if (!IS_SERVERLESS) {
+    if (!JWT_SECRET || JWT_SECRET.length < 16) {
+        throw new Error("JWT_SECRET environment variable must be set and at least 16 characters.");
+    }
+    if (
+        process.env.NODE_ENV === "production" &&
+        /change[_-]?this|change[_-]?me/i.test(JWT_SECRET)
+    ) {
+        throw new Error("JWT_SECRET must not use an example placeholder value in production.");
+    }
+}
+
+try {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+} catch (err) {
+    console.warn("Could not prepare uploads directory:", err.message);
+}
 
 const CONFIGURED_CORS_ORIGINS = (process.env.CORS_ORIGIN || "")
     .split(",")
@@ -356,7 +382,44 @@ app.get("/favicon.ico", (req, res) => {
     res.status(204).end();
 });
 
-app.get("/uploads/:filename", requireAuthOrMediaCookie, async (req, res) => {
+app.get("/socket.io/socket.io.js", (req, res) => {
+    if (IS_SERVERLESS) {
+        res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+        return res.send("// Socket.IO persistent server disabled in serverless HTTP runtime.");
+    }
+    const clientDist = path.join(__dirname, "node_modules", "socket.io", "client-dist", "socket.io.min.js");
+    if (fs.existsSync(clientDist)) {
+        return res.sendFile(clientDist);
+    }
+    res.status(404).end();
+});
+
+async function ensureServerConfiguredAndDbReady(req, res, next) {
+    const missing = getMissingConfigVars();
+    if (missing.length > 0) {
+        return res.status(503).json({
+            error: `Deployment configuration incomplete. Set environment variables: ${missing.join(", ")}.`
+        });
+    }
+    try {
+        await db.initDatabase();
+        next();
+    } catch (err) {
+        console.error("Database initialization error:", err.message);
+        return res.status(503).json({
+            error: "Database unavailable. Verify DATABASE_URL and PostgreSQL connectivity."
+        });
+    }
+}
+
+app.use("/api", (req, res, next) => {
+    if (req.path === "/health") {
+        return next();
+    }
+    return ensureServerConfiguredAndDbReady(req, res, next);
+});
+
+app.get("/uploads/:filename", ensureServerConfiguredAndDbReady, requireAuthOrMediaCookie, async (req, res) => {
     try {
         const rawParam = String(req.params.filename || "");
         const safeName = path.basename(rawParam);
@@ -655,18 +718,31 @@ async function requireConversationMember(req, res, next) {
 // =====================================
 
 app.get("/api/health", async (req, res) => {
+    const missing = getMissingConfigVars();
+    if (missing.length > 0) {
+        return res.status(503).json({
+            status: "misconfigured",
+            database: db.isDatabaseConfigured() ? "configured" : "missing",
+            serverless: IS_SERVERLESS,
+            missingEnv: missing
+        });
+    }
     try {
+        await db.initDatabase();
         await db.pool.query("SELECT 1");
         res.json({
             status: "ok",
             database: "connected",
+            serverless: IS_SERVERLESS,
+            realtimeMode: IS_SERVERLESS ? "http-polling" : "websocket",
             uptimeSeconds: Math.floor(process.uptime()),
             onlineUsersCount: onlineUsers.size
         });
     } catch (err) {
         res.status(500).json({
             status: "error",
-            database: "disconnected"
+            database: "disconnected",
+            serverless: IS_SERVERLESS
         });
     }
 });
@@ -1045,6 +1121,45 @@ app.get("/api/conversations/:id/messages", requireAuth, requireConversationMembe
     } catch (err) {
         console.error("Get messages error:", err);
         res.status(500).json({ error: "Failed to load messages." });
+    }
+});
+
+app.post("/api/conversations/:id/messages", requireAuth, requireConversationMember, async (req, res) => {
+    try {
+        const isEncrypted = Boolean(req.body?.isEncrypted);
+        const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+        const encryptedPayload = isEncrypted ? validateEncryptedPayload(req.body?.encryptedPayload) : null;
+
+        if (isEncrypted) {
+            if (!encryptedPayload) {
+                return res.status(400).json({ error: "Invalid encrypted message payload." });
+            }
+        } else {
+            if (!text) {
+                return res.status(400).json({ error: "Message cannot be empty." });
+            }
+            if (text.length > MAX_MESSAGE_LENGTH) {
+                return res.status(400).json({ error: `Message cannot exceed ${MAX_MESSAGE_LENGTH} characters.` });
+            }
+        }
+
+        const saved = await db.saveMessage({
+            conversationId: req.conversationId,
+            senderId: req.user.id,
+            body: isEncrypted ? "" : text,
+            isEncrypted,
+            encryptedPayload,
+            messageType: "text"
+        });
+
+        const message = formatMessagePayload(saved, req.user.username);
+        const participantIds = await db.getConversationParticipantIds(req.conversationId);
+        emitToParticipants(participantIds, "receive_message", message);
+
+        res.status(201).json({ message });
+    } catch (err) {
+        console.error("Create message error:", err);
+        res.status(500).json({ error: "Failed to send message." });
     }
 });
 
@@ -2040,7 +2155,10 @@ async function shutdownGracefully(signal) {
     setTimeout(() => process.exit(0), 4000).unref();
 }
 
-process.on("SIGINT", () => shutdownGracefully("SIGINT"));
-process.on("SIGTERM", () => shutdownGracefully("SIGTERM"));
+if (require.main === module) {
+    process.on("SIGINT", () => shutdownGracefully("SIGINT"));
+    process.on("SIGTERM", () => shutdownGracefully("SIGTERM"));
+    startServer();
+}
 
-startServer();
+module.exports = app;

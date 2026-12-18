@@ -194,6 +194,8 @@ let recordingSeconds = 0;
 
 let socket = null;
 let isConnected = false;
+let isServerlessRuntime = false;
+let serverlessPollTimer = null;
 let isTypingSent = false;
 let typingStopTimer = null;
 let searchDebounceTimer = null;
@@ -436,6 +438,7 @@ function showChatApp() {
 
 function clearSession() {
     stopTypingSignal();
+    stopServerlessSync();
     clearStagedAttachment();
     cancelVoiceRecording();
     closeMessageSearch();
@@ -1688,10 +1691,16 @@ async function submitMessageEdit(messageId, rawText) {
                 bodyPayload = encrypted;
             }
         }
-        await apiRequest(`/api/messages/${messageId}`, {
+        const updatedRes = await apiRequest(`/api/messages/${messageId}`, {
             method: "PATCH",
             body: JSON.stringify(bodyPayload)
         });
+        if ((!socket || !socket.connected) && target && updatedRes?.message) {
+            target.text = text;
+            target.isEncrypted = Boolean(updatedRes.message.isEncrypted);
+            target.encryptedPayload = updatedRes.message.encryptedPayload || null;
+            target.editedAt = updatedRes.message.editedAt;
+        }
         editingMessageId = null;
         renderMessages({ preserveScroll: true });
     } catch (err) {
@@ -1761,6 +1770,18 @@ async function deleteMessageById(messageId, scope = "everyone", conversationId =
         });
         if (scope === "me" && conversationId) {
             removeHiddenMessageFromState(Number(conversationId), Number(messageId));
+        } else if ((!socket || !socket.connected) && scope === "everyone") {
+            const convId = Number(conversationId || activeConversationId);
+            const list = messagesByConversation[convId] || [];
+            const target = list.find(m => Number(m.id) === Number(messageId));
+            if (target) {
+                target.isDeleted = true;
+                target.text = "";
+                target.fileUrl = null;
+                target.fileName = null;
+                target.reactions = [];
+            }
+            renderMessages({ preserveScroll: true });
         }
     } catch (err) {
         showToast(err.message);
@@ -1769,10 +1790,18 @@ async function deleteMessageById(messageId, scope = "everyone", conversationId =
 
 async function toggleMessageReaction(messageId, emoji) {
     try {
-        await apiRequest(`/api/messages/${messageId}/reactions`, {
+        const res = await apiRequest(`/api/messages/${messageId}/reactions`, {
             method: "POST",
             body: JSON.stringify({ emoji })
         });
+        if ((!socket || !socket.connected) && activeConversationId && res?.reactions) {
+            const list = messagesByConversation[activeConversationId] || [];
+            const target = list.find(m => Number(m.id) === Number(messageId));
+            if (target) {
+                target.reactions = res.reactions;
+                renderMessages({ preserveScroll: true });
+            }
+        }
     } catch (err) {
         showToast(err.message);
     }
@@ -1881,15 +1910,134 @@ async function runMessageSearch(queryText) {
 
 
 // =====================================
-// 8. SOCKET.IO CONNECTION
+// 8. SOCKET.IO & SERVERLESS SYNC
 // =====================================
 
-function connectSocket() {
-    if (typeof io === "undefined") {
-        setConnectionBanner("Socket.IO client unavailable. Open Vynk via http://localhost:3000.");
+function stopServerlessSync() {
+    if (serverlessPollTimer) {
+        clearInterval(serverlessPollTimer);
+        serverlessPollTimer = null;
+    }
+}
+
+async function pollServerlessUpdates() {
+    if (!authToken || document.hidden || !isServerlessRuntime) return;
+    try {
+        const convData = await apiRequest("/api/conversations");
+        conversations = convData.conversations || [];
+        if (activeConversationId && conversations.some(c => c.conversationId === activeConversationId)) {
+            const msgData = await apiRequest(`/api/conversations/${activeConversationId}/messages`);
+            const conv = conversations.find(c => c.conversationId === activeConversationId);
+            const list = msgData.messages || [];
+            await decryptMessagesList(list, conv);
+            messagesByConversation[activeConversationId] = list;
+            renderMessages({ preserveScroll: true });
+            updateChatHeader();
+        }
+        renderSidebarList();
+        if (currentNavTab === "status") {
+            await loadStatuses();
+        }
+    } catch {
+        // Silent background sync retry
+    }
+}
+
+function startServerlessSync() {
+    stopServerlessSync();
+    isConnected = true;
+    setConnectionBanner("HTTP sync active (serverless deployment). Messaging, E2EE & statuses sync automatically.");
+    serverlessPollTimer = setInterval(pollServerlessUpdates, 3000);
+}
+
+async function probeRuntimeCapabilities() {
+    try {
+        const response = await fetch("/api/health");
+        const data = await response.json().catch(() => ({}));
+        isServerlessRuntime = Boolean(data.serverless);
+        if (data.status === "misconfigured") {
+            const missing = Array.isArray(data.missingEnv) && data.missingEnv.length > 0
+                ? data.missingEnv.join(", ")
+                : "DATABASE_URL and JWT_SECRET";
+            showAuthError(`Server deployment setup incomplete. Configure environment variables: ${missing}.`);
+        }
+        return data;
+    } catch {
+        return null;
+    }
+}
+
+async function handleIncomingMessage(msg) {
+    if (!msg || !msg.conversationId) return;
+
+    const convId = Number(msg.conversationId);
+    let conv = conversations.find(c => c.conversationId === convId);
+
+    if (!conv) {
+        await loadConversations();
+        conv = conversations.find(c => c.conversationId === convId);
+    }
+
+    await decryptMessageRecord(msg, conv);
+
+    const existingConvIndex = conversations.findIndex(c => c.conversationId === convId);
+    if (existingConvIndex !== -1) {
+        const targetConv = conversations[existingConvIndex];
+        targetConv.lastMessage = msg.text || "";
+        targetConv.lastIsEncrypted = Boolean(msg.isEncrypted);
+        targetConv.lastMessageType = msg.messageType || "text";
+        targetConv.lastFileName = msg.fileName || null;
+        targetConv.lastIsDeleted = Boolean(msg.isDeleted);
+        targetConv.lastSenderName = msg.senderUsername;
+        targetConv.lastMessageTime = msg.time;
+        conversations.splice(existingConvIndex, 1);
+        conversations.unshift(targetConv);
+    }
+
+    if (!messagesByConversation[convId]) {
+        messagesByConversation[convId] = [];
+    }
+
+    if (!messagesByConversation[convId].some(existing => existing.id === msg.id)) {
+        messagesByConversation[convId].push(msg);
+    }
+
+    const isFromMe = Number(msg.senderId) === Number(currentUser.id);
+    if (!isFromMe && typingByConversation.has(convId)) {
+        typingByConversation.get(convId).delete(Number(msg.senderId));
+    }
+
+    if (convId === activeConversationId) {
+        renderMessages();
+        updateChatHeader();
+        if (!isFromMe && !document.hidden) {
+            markConversationAsRead(convId);
+        }
+    } else if (!isFromMe) {
+        unreadCounts[convId] = (unreadCounts[convId] || 0) + 1;
+        updateDocumentTitleBadge();
+    }
+
+    if (!isFromMe) {
+        const title = conv?.isGroup
+            ? `${msg.senderUsername} in ${getConversationTitle(conv)}`
+            : msg.senderUsername;
+        const preview = msg.text || getPreviewFallback(msg.messageType, msg.fileName);
+        triggerIncomingNotification(title, preview, convId);
+    }
+
+    renderSidebarList();
+}
+
+async function connectSocket() {
+    await probeRuntimeCapabilities();
+
+    if (isServerlessRuntime || typeof io === "undefined") {
+        startServerlessSync();
         return;
     }
 
+    stopServerlessSync();
     if (socket) {
         socket.disconnect();
     }
@@ -1999,67 +2147,7 @@ function connectSocket() {
         }
     });
 
-    socket.on("receive_message", async (msg) => {
-        if (!msg || !msg.conversationId) return;
-
-        const convId = Number(msg.conversationId);
-        let conv = conversations.find(c => c.conversationId === convId);
-
-        if (!conv) {
-            await loadConversations();
-            conv = conversations.find(c => c.conversationId === convId);
-        }
-
-        await decryptMessageRecord(msg, conv);
-
-        const existingConvIndex = conversations.findIndex(c => c.conversationId === convId);
-        if (existingConvIndex !== -1) {
-            const targetConv = conversations[existingConvIndex];
-            targetConv.lastMessage = msg.text || "";
-            targetConv.lastIsEncrypted = Boolean(msg.isEncrypted);
-            targetConv.lastMessageType = msg.messageType || "text";
-            targetConv.lastFileName = msg.fileName || null;
-            targetConv.lastIsDeleted = Boolean(msg.isDeleted);
-            targetConv.lastSenderName = msg.senderUsername;
-            targetConv.lastMessageTime = msg.time;
-            conversations.splice(existingConvIndex, 1);
-            conversations.unshift(targetConv);
-        }
-
-        if (!messagesByConversation[convId]) {
-            messagesByConversation[convId] = [];
-        }
-
-        if (!messagesByConversation[convId].some(existing => existing.id === msg.id)) {
-            messagesByConversation[convId].push(msg);
-        }
-
-        const isFromMe = Number(msg.senderId) === Number(currentUser.id);
-        if (!isFromMe && typingByConversation.has(convId)) {
-            typingByConversation.get(convId).delete(Number(msg.senderId));
-        }
-
-        if (convId === activeConversationId) {
-            renderMessages();
-            updateChatHeader();
-            if (!isFromMe && !document.hidden) {
-                markConversationAsRead(convId);
-            }
-        } else if (!isFromMe) {
-            unreadCounts[convId] = (unreadCounts[convId] || 0) + 1;
-            updateDocumentTitleBadge();
-        }
-
-        if (!isFromMe) {
-            const title = conv?.isGroup
-                ? `${msg.senderUsername} in ${getConversationTitle(conv)}`
-                : msg.senderUsername;
-            const preview = msg.text || getPreviewFallback(msg.messageType, msg.fileName);
-            triggerIncomingNotification(title, preview, convId);
-        }
-
-        renderSidebarList();
-    });
+    socket.on("receive_message", handleIncomingMessage);
 
     socket.on("message_edited", async (payload) => {
         const convId = Number(payload?.conversationId);
@@ -2347,6 +2435,11 @@ async function startCall(callType) {
         return;
     }
 
+    if (isServerlessRuntime) {
+        showToast("Voice & video calls require a WebSocket server (not supported on Vercel serverless).");
+        return;
+    }
+
     if (!socket || !isConnected) {
         showToast("Not connected to server.");
         return;
@@ -2561,12 +2654,15 @@ async function uploadAttachment(file, caption = "", kind = "file") {
 
     sendButton.disabled = true;
     try {
-        await apiRequest(`/api/conversations/${activeConversationId}/attachments`, {
+        const res = await apiRequest(`/api/conversations/${activeConversationId}/attachments`, {
             method: "POST",
             body: formData
         });
         clearStagedAttachment();
         messageInput.value = "";
+        if ((!socket || !socket.connected) && res?.message) {
+            await handleIncomingMessage(res.message);
+        }
     } catch (err) {
         showToast(err.message || "Failed to upload file.");
     } finally {
@@ -2595,7 +2691,7 @@ async function sendMessage() {
 
     if (!text) return;
 
-    if (!socket || !isConnected) {
+    if (!isConnected && !isServerlessRuntime) {
         showToast("Not connected to server. Please wait.");
         return;
     }
@@ -2620,14 +2716,32 @@ async function sendMessage() {
         // Fallback if encryption key setup fails
     }
 
-    socket.emit("send_message", emitPayload, (ack) => {
-        if (!ack || !ack.ok) {
-            showToast(ack?.error || "Failed to send message.");
-            if (!messageInput.value) {
-                messageInput.value = text;
+    if (socket && socket.connected && !isServerlessRuntime) {
+        socket.emit("send_message", emitPayload, (ack) => {
+            if (!ack || !ack.ok) {
+                showToast(ack?.error || "Failed to send message.");
+                if (!messageInput.value) {
+                    messageInput.value = text;
+                }
             }
+        });
+        return;
+    }
+
+    try {
+        const res = await apiRequest(`/api/conversations/${conversationId}/messages`, {
+            method: "POST",
+            body: JSON.stringify(emitPayload)
+        });
+        if (res?.message) {
+            await handleIncomingMessage(res.message);
         }
-    });
+    } catch (err) {
+        showToast(err.message || "Failed to send message.");
+        if (!messageInput.value) {
+            messageInput.value = text;
+        }
+    }
 }
 
 function formatDuration(seconds) {
@@ -3554,6 +3668,7 @@ document.addEventListener("keydown", (event) => {
 // =====================================
 
 async function bootstrap() {
+    await probeRuntimeCapabilities();
     if (!authToken) {
         showAuthScreen();
         return;

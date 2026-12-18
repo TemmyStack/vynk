@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "version": 2,
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api"
+    },
+    {
+      "source": "/uploads/(.*)",
+      "destination": "/api"
+    },
+    {
+      "source": "/socket.io/socket.io.js",
+      "destination": "/api"
+    },
+    {
+      "source": "/favicon.ico",
+      "destination": "/api"
+    }
+  ]
+}

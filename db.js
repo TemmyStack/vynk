@@ -2,30 +2,65 @@ const fs = require("fs");
 const path = require("path");
 const { Pool } = require("pg");
 
-if (!process.env.DATABASE_URL) {
-    throw new Error("DATABASE_URL environment variable is required.");
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+let _pool = null;
+let _initPromise = null;
+
+function isDatabaseConfigured() {
+    return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim());
 }
 
-const useSsl =
-    process.env.DATABASE_SSL === "true" ||
-    (process.env.DATABASE_URL || "").includes("sslmode=require");
+function shouldUseSsl(connectionString) {
+    if (process.env.DATABASE_SSL === "false" || connectionString.includes("sslmode=disable")) {
+        return false;
+    }
+    if (process.env.DATABASE_SSL === "true" || connectionString.includes("sslmode=require")) {
+        return true;
+    }
+    if (IS_SERVERLESS && !/localhost|127\.0\.0\.1/.test(connectionString)) {
+        return true;
+    }
+    return false;
+}
 
-const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    max: Number(process.env.PG_POOL_MAX) || 20,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 5000,
-    ...(useSsl ? { ssl: { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" } } : {})
-});
+function getPool() {
+    if (_pool) return _pool;
+    if (!isDatabaseConfigured()) {
+        throw new Error("DATABASE_URL environment variable is required.");
+    }
+    const connectionString = process.env.DATABASE_URL.trim();
+    const useSsl = shouldUseSsl(connectionString);
+    _pool = new Pool({
+        connectionString,
+        max: Number(process.env.PG_POOL_MAX) || (IS_SERVERLESS ? 5 : 20),
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 8000,
+        ...(useSsl ? { ssl: { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" } } : {})
+    });
+    _pool.on("error", (err) => {
+        console.error("Unexpected PostgreSQL pool error:", err.message);
+    });
+    return _pool;
+}
 
-pool.on("error", (err) => {
-    console.error("Unexpected PostgreSQL pool error:", err.message);
-});
+const pool = {
+    query: (...args) => getPool().query(...args),
+    connect: (...args) => getPool().connect(...args),
+    end: () => (_pool ? _pool.end() : Promise.resolve())
+};
 
 async function initDatabase() {
-    const schemaPath = path.join(__dirname, "schema.sql");
-    const schemaSql = fs.readFileSync(schemaPath, "utf8");
-    await pool.query(schemaSql);
+    if (_initPromise) return _initPromise;
+    _initPromise = (async () => {
+        const schemaPath = path.join(__dirname, "schema.sql");
+        const schemaSql = fs.readFileSync(schemaPath, "utf8");
+        await pool.query(schemaSql);
+    })().catch((err) => {
+        _initPromise = null;
+        throw err;
+    });
+    return _initPromise;
 }
 
 async function createUser({ username, email, passwordHash }) {
@@ -848,6 +883,7 @@ async function markMissedCallsSeen(userId) {
 
 module.exports = {
     pool,
+    isDatabaseConfigured,
     initDatabase,
     createUser,
     findUserByIdentifier,

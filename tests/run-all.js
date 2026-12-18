@@ -104,10 +104,10 @@ function waitForEvent(socketClient, eventName, predicate = () => true, timeoutMs
 
 async function run() {
     // 1. Syntax checks across all JS files
-    ["db.js", "ai.js", "server.js", "script.js"].forEach(file => {
+    ["db.js", "ai.js", "server.js", "script.js", "api/index.js"].forEach(file => {
         execFileSync(process.execPath, ["--check", path.join(ROOT_DIR, file)], { stdio: "inherit" });
     });
-    console.log("[PASS] Syntax checks passed for db.js, ai.js, server.js, script.js");
+    console.log("[PASS] Syntax checks passed for db.js, ai.js, server.js, script.js, api/index.js");
 
     // 2. Health check + security headers
     const health = await api("/api/health");
@@ -358,8 +358,17 @@ async function run() {
     });
     assert.strictEqual(adminAdd.status, 201, "Group admin should be able to add users");
 
+    // 4E. HTTP REST message fallback endpoint (used on serverless deployments)
+    const restMsgRes = await api(`/api/conversations/${convId}/messages`, {
+        method: "POST",
+        token: temmy.token,
+        body: { text: `REST message check ${Date.now()}` }
+    });
+    assert.strictEqual(restMsgRes.status, 201);
+    assert.ok(restMsgRes.data.message?.id);
+
     sMercy.close();
-    console.log("[PASS] Upload auth, magic-byte check & group admin guard verified");
+    console.log("[PASS] Upload auth, magic-byte check, REST message fallback & group admin guard verified");
 
     // 5. Phase 10 AI Assistant (smart replies, summarize, rewrite + empty-draft validation)
     const aiReplies = await api("/api/ai/assist", {
