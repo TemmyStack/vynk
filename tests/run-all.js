@@ -284,6 +284,14 @@ async function run() {
     assert.strictEqual(activeCallAck.targetOffline, false);
     await incomingPromise;
 
+    // Caller already on an active call cannot start a second overlapping call
+    const busySelfAck = await sTemmy.emitAck("call_initiate", {
+        conversationId: convId,
+        callType: "audio",
+        offer: { type: "offer", sdp: "v=0\r\n" }
+    });
+    assert.strictEqual(busySelfAck.ok, false, "Caller already in a call must be rejected");
+
     let spoofedCallEnded = false;
     sTemmy.on("call_ended", (p) => {
         if (Number(p?.userId) === mercy.user.id) spoofedCallEnded = true;

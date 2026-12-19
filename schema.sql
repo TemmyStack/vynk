@@ -169,3 +169,10 @@ CREATE INDEX IF NOT EXISTS idx_statuses_media_url
 
 CREATE INDEX IF NOT EXISTS idx_statuses_expires_at
     ON statuses (expires_at);
+
+CREATE TABLE IF NOT EXISTS uploaded_files (
+    file_url TEXT PRIMARY KEY,
+    content_type VARCHAR(120) NOT NULL,
+    data BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

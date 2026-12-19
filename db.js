@@ -31,13 +31,19 @@ function getPool() {
     }
     const connectionString = process.env.DATABASE_URL.trim();
     const useSsl = shouldUseSsl(connectionString);
-    _pool = new Pool({
+    const hasExplicitSslMode = /[?&]sslmode=/i.test(connectionString);
+    const poolConfig = {
         connectionString,
         max: Number(process.env.PG_POOL_MAX) || (IS_SERVERLESS ? 5 : 20),
         idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 8000,
-        ...(useSsl ? { ssl: { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" } } : {})
-    });
+        connectionTimeoutMillis: 25000,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10000
+    };
+    if (useSsl && (!hasExplicitSslMode || process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === "false")) {
+        poolConfig.ssl = { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" };
+    }
+    _pool = new Pool(poolConfig);
     _pool.on("error", (err) => {
         console.error("Unexpected PostgreSQL pool error:", err.message);
     });
@@ -833,6 +839,31 @@ async function cleanupExpiredStatuses() {
     return result.rows.map(r => r.mediaUrl).filter(Boolean);
 }
 
+async function saveUploadedBlob(fileUrl, contentType, buffer) {
+    await pool.query(
+        `INSERT INTO uploaded_files (file_url, content_type, data)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (file_url)
+         DO UPDATE SET content_type = EXCLUDED.content_type, data = EXCLUDED.data`,
+        [fileUrl, contentType, buffer]
+    );
+}
+
+async function getUploadedBlob(fileUrl) {
+    const result = await pool.query(
+        `SELECT content_type AS "contentType", data
+         FROM uploaded_files
+         WHERE file_url = $1
+         LIMIT 1`,
+        [fileUrl]
+    );
+    return result.rows[0] || null;
+}
+
+async function deleteUploadedBlob(fileUrl) {
+    await pool.query(`DELETE FROM uploaded_files WHERE file_url = $1`, [fileUrl]);
+}
+
 async function createCallLog({ conversationId, callerId, calleeId, callType = "audio", status = "missed", seenByCallee = false }) {
     const result = await pool.query(
         `INSERT INTO call_logs (conversation_id, caller_id, callee_id, call_type, status, seen_by_callee)
@@ -923,6 +954,9 @@ module.exports = {
     recordStatusView,
     deleteStatus,
     cleanupExpiredStatuses,
+    saveUploadedBlob,
+    getUploadedBlob,
+    deleteUploadedBlob,
     createCallLog,
     getUnseenMissedCalls,
     markMissedCallsSeen

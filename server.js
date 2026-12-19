@@ -23,7 +23,8 @@ const MAX_USERNAME_LENGTH = 32;
 const MAX_GROUP_NAME_LENGTH = 60;
 const MAX_MESSAGE_LENGTH = 2000;
 const MAX_STATUS_LENGTH = 500;
-const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = IS_SERVERLESS ? 4 * 1024 * 1024 : 15 * 1024 * 1024;
+const MAX_UPLOAD_MB = Math.round(MAX_UPLOAD_BYTES / (1024 * 1024));
 const UPLOADS_DIR = IS_SERVERLESS
     ? path.join(os.tmpdir(), "vynk-uploads")
     : path.join(__dirname, "uploads");
@@ -149,6 +150,7 @@ function deleteUploadedFileByUrl(fileUrl) {
     if (fullPath.startsWith(UPLOADS_DIR + path.sep)) {
         fs.unlink(fullPath, () => {});
     }
+    db.deleteUploadedBlob(fileUrl).catch(() => {});
 }
 
 function verifyUploadedFileSignature(filePath, baseMime) {
@@ -438,10 +440,6 @@ app.get("/uploads/:filename", ensureServerConfiguredAndDbReady, requireAuthOrMed
             return res.status(400).json({ error: "Invalid file path." });
         }
 
-        if (!fs.existsSync(fullPath)) {
-            return res.status(404).json({ error: "File not found." });
-        }
-
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Cache-Control", "private, max-age=3600");
         const ext = path.extname(safeName).toLowerCase();
@@ -449,7 +447,17 @@ app.get("/uploads/:filename", ensureServerConfiguredAndDbReady, requireAuthOrMed
         if (!inlineMediaExts.has(ext)) {
             res.setHeader("Content-Disposition", "attachment");
         }
-        res.sendFile(fullPath);
+
+        if (fs.existsSync(fullPath)) {
+            return res.sendFile(fullPath);
+        }
+
+        const blob = await db.getUploadedBlob(fileUrl);
+        if (!blob) {
+            return res.status(404).json({ error: "File not found." });
+        }
+        res.setHeader("Content-Type", blob.contentType || "application/octet-stream");
+        return res.send(blob.data);
     } catch (err) {
         console.error("Serve upload error:", err);
         res.status(500).json({ error: "Failed to serve uploaded file." });
@@ -735,10 +743,12 @@ app.get("/api/health", async (req, res) => {
             database: "connected",
             serverless: IS_SERVERLESS,
             realtimeMode: IS_SERVERLESS ? "http-polling" : "websocket",
+            maxUploadBytes: MAX_UPLOAD_BYTES,
             uptimeSeconds: Math.floor(process.uptime()),
             onlineUsersCount: onlineUsers.size
         });
     } catch (err) {
+        console.error("/api/health error:", err.message);
         res.status(500).json({
             status: "error",
             database: "disconnected",
@@ -1218,6 +1228,11 @@ app.post(
             const safeName = sanitizeOriginalFilename(req.file.originalname);
             const fileUrl = `/uploads/${encodeURIComponent(req.file.filename)}`;
 
+            if (IS_SERVERLESS) {
+                const fileBytes = fs.readFileSync(req.file.path);
+                await db.saveUploadedBlob(fileUrl, baseMime, fileBytes);
+            }
+
             const saved = await db.saveMessage({
                 conversationId: req.conversationId,
                 senderId: req.user.id,
@@ -1587,6 +1602,10 @@ app.post("/api/statuses", uploadLimiter, requireAuth, upload.single("file"), asy
             }
             mediaType = baseMime.startsWith("video/") ? "video" : "image";
             mediaUrl = `/uploads/${encodeURIComponent(req.file.filename)}`;
+            if (IS_SERVERLESS) {
+                const fileBytes = fs.readFileSync(req.file.path);
+                await db.saveUploadedBlob(mediaUrl, baseMime, fileBytes);
+            }
         } else if (!content) {
             return res.status(400).json({ error: "Enter status text or upload a photo/video." });
         }
@@ -1671,7 +1690,7 @@ app.delete("/api/statuses/:id", requireAuth, async (req, res) => {
 app.use((err, req, res, next) => {
     if (err instanceof multer.MulterError) {
         if (err.code === "LIMIT_FILE_SIZE") {
-            return res.status(400).json({ error: "File is too large (maximum 15 MB)." });
+            return res.status(400).json({ error: `File is too large (maximum ${MAX_UPLOAD_MB} MB).` });
         }
         return res.status(400).json({ error: err.message });
     }
@@ -1926,6 +1945,11 @@ io.on("connection", async (socket) => {
                 return;
             }
 
+            if (activeCalls.has(Number(user.id))) {
+                if (typeof callback === "function") callback({ ok: false, error: "You are already on another call." });
+                return;
+            }
+
             if (activeCalls.has(Number(targetUserId))) {
                 if (typeof callback === "function") callback({ ok: false, error: "User is currently busy on another call." });
                 return;
@@ -2086,7 +2110,7 @@ io.on("connection", async (socket) => {
         }
     });
 
-    socket.on("disconnect", (reason) => {
+    socket.on("disconnect", async (reason) => {
         console.log(`[Socket] Disconnected: ${user.username} (${socket.id}, ${reason})`);
         const entry = onlineUsers.get(user.id);
         if (entry) {
@@ -2105,6 +2129,18 @@ io.on("connection", async (socket) => {
                         userId: user.id,
                         reason: "disconnected"
                     });
+                    try {
+                        await recordCallHistoryMessage({
+                            conversationId: callInfo.conversationId,
+                            callerId: callInfo.callerId,
+                            callerUsername: callInfo.callerUsername,
+                            calleeId: callInfo.calleeId,
+                            callType: callInfo.callType,
+                            status: callInfo.answered ? "answered" : "missed"
+                        });
+                    } catch (err) {
+                        console.error("disconnect call history error:", err);
+                    }
                 }
             }
         }
@@ -2127,7 +2163,16 @@ async function runExpiredStatusCleanup() {
 
 async function startServer() {
     try {
-        await db.initDatabase();
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+            try {
+                await db.initDatabase();
+                break;
+            } catch (err) {
+                if (attempt === 3) throw err;
+                console.warn(`PostgreSQL startup attempt ${attempt} failed (${err.message}); retrying...`);
+                await new Promise(r => setTimeout(r, 2000));
+            }
+        }
         console.log("PostgreSQL connected and schema initialized.");
         await runExpiredStatusCleanup();
         setInterval(runExpiredStatusCleanup, 60 * 60 * 1000).unref();

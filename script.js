@@ -164,7 +164,7 @@ const BASE_DOCUMENT_TITLE = "Vynk - Connect Beyond Limits";
 const TOKEN_STORAGE_KEY = "vynk_auth_token";
 const NOTIF_STORAGE_KEY = "vynk_notifications_enabled";
 const MAX_MESSAGE_LENGTH = 2000;
-const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+let maxUploadBytes = 15 * 1024 * 1024;
 const REACTION_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 let authToken = sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
@@ -196,6 +196,7 @@ let socket = null;
 let isConnected = false;
 let isServerlessRuntime = false;
 let serverlessPollTimer = null;
+let isServerlessPolling = false;
 let isTypingSent = false;
 let typingStopTimer = null;
 let searchDebounceTimer = null;
@@ -1921,7 +1922,8 @@ function stopServerlessSync() {
 }
 
 async function pollServerlessUpdates() {
-    if (!authToken || document.hidden || !isServerlessRuntime) return;
+    if (!authToken || document.hidden || !isServerlessRuntime || isServerlessPolling) return;
+    isServerlessPolling = true;
     try {
         const convData = await apiRequest("/api/conversations");
         conversations = convData.conversations || [];
@@ -1931,7 +1933,12 @@ async function pollServerlessUpdates() {
             const list = msgData.messages || [];
             await decryptMessagesList(list, conv);
             messagesByConversation[activeConversationId] = list;
-            renderMessages({ preserveScroll: true });
+            if (conv && list.length > 0 && list.at(-1).isEncrypted && list.at(-1).text) {
+                conv.lastMessage = list.at(-1).text;
+            }
+            if (editingMessageId === null && openReactionPickerMessageId === null) {
+                renderMessages({ preserveScroll: true });
+            }
             updateChatHeader();
         }
         renderSidebarList();
@@ -1940,6 +1947,8 @@ async function pollServerlessUpdates() {
         }
     } catch {
         // Silent background sync retry
+    } finally {
+        isServerlessPolling = false;
     }
 }
 
@@ -1955,6 +1964,9 @@ async function probeRuntimeCapabilities() {
         const response = await fetch("/api/health");
         const data = await response.json().catch(() => ({}));
         isServerlessRuntime = Boolean(data.serverless);
+        if (Number.isFinite(Number(data.maxUploadBytes)) && Number(data.maxUploadBytes) > 0) {
+            maxUploadBytes = Number(data.maxUploadBytes);
+        }
         if (data.status === "misconfigured") {
             const missing = Array.isArray(data.missingEnv) && data.missingEnv.length > 0
                 ? data.missingEnv.join(", ")
@@ -2623,8 +2635,9 @@ function clearStagedAttachment() {
 
 function stageSelectedFile(file) {
     if (!file) return;
-    if (file.size > MAX_UPLOAD_BYTES) {
-        showToast("File is too large (maximum 15 MB).");
+    if (file.size > maxUploadBytes) {
+        const maxMb = Math.round(maxUploadBytes / (1024 * 1024));
+        showToast(`File is too large (maximum ${maxMb} MB).`);
         fileInput.value = "";
         return;
     }
