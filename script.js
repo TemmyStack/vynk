@@ -164,6 +164,10 @@ const settingsEmailEl = document.getElementById("settings-email");
 const settingsVerifiedBadge = document.getElementById("settings-verified-badge");
 const settingsKeyVersionEl = document.getElementById("settings-key-version");
 const settingsKeyFingerprintEl = document.getElementById("settings-key-fingerprint");
+const setupDeviceKeyBox = document.getElementById("setup-device-key-box");
+const setupDeviceKeyForm = document.getElementById("setup-device-key-form");
+const setupKeyPasswordInput = document.getElementById("setup-key-password-input");
+const setupDeviceKeyBtn = document.getElementById("setup-device-key-btn");
 const changePasswordForm = document.getElementById("change-password-form");
 const currentPasswordInput = document.getElementById("current-password-input");
 const newPasswordInput = document.getElementById("new-password-input");
@@ -943,11 +947,13 @@ async function ensureIdentityKeyring(user, plaintextSecret = null) {
         // Case 3: Fresh browser with server public key, but missing/unwrapped bundle (e.g., password was reset or legacy account from another device)
         identityKeyring = null;
         identityKeys = null;
-        if (bundleUnwrapFailed || user.recoveryKeyBundle) {
-            setTimeout(() => {
-                showToast("Open ⚙️ Settings to restore your E2EE recovery key for older messages, or create a new device key.");
-            }, 600);
-        }
+        setTimeout(() => {
+            showToast(
+                bundleUnwrapFailed || user.recoveryKeyBundle
+                    ? "Open ⚙️ Settings to restore your E2EE recovery key or activate a new key."
+                    : "Open ⚙️ Settings to activate end-to-end encryption on this browser."
+            );
+        }, 600);
         return null;
     } catch {
         return null;
@@ -3849,6 +3855,10 @@ function openSettingsModal() {
     settingsKeyFingerprintEl.textContent = identityKeys?.fingerprint
         || currentUser.keyFingerprint
         || "Not generated yet";
+    if (setupDeviceKeyBox) {
+        setupDeviceKeyBox.classList.toggle("hidden", Boolean(identityKeys));
+        if (setupDeviceKeyForm) setupDeviceKeyForm.reset();
+    }
     recoveryKeyDisplay.classList.add("hidden");
     recoveryKeyCode.textContent = "";
     recoveryStatusText.textContent = currentUser.recoveryKeyBundle
@@ -4096,6 +4106,27 @@ if (settingsModal) {
     settingsModal.addEventListener("click", (event) => {
         if (event.target === settingsModal) {
             closeSettingsModal();
+        }
+    });
+}
+
+if (setupDeviceKeyForm) {
+    setupDeviceKeyForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const syncSecret = setupKeyPasswordInput?.value || "";
+        setupDeviceKeyBtn.disabled = true;
+        try {
+            await rotateIdentityKeyPair(syncSecret || null);
+            openSettingsModal();
+            updateChatHeader();
+            await loadConversations();
+            showToast(syncSecret
+                ? "New E2EE device key activated and backed up for your account!"
+                : "New E2EE device key activated on this browser!");
+        } catch (err) {
+            showToast(err.message || "Failed to activate E2EE key.");
+        } finally {
+            setupDeviceKeyBtn.disabled = false;
         }
     });
 }

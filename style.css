@@ -2125,6 +2125,19 @@ body {
     margin-top: 10px;
 }
 
+.setup-device-key-box {
+    margin-top: 12px;
+    padding: 12px;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 10px;
+}
+
+.setup-device-key-box .modal-subtitle {
+    color: #92400e;
+    margin-bottom: 8px;
+}
+
 .delete-choice-btn.danger:hover {
     background: #ffe4e6;
 }

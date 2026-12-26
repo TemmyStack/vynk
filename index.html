@@ -559,6 +559,13 @@
                     <span id="settings-key-version">E2EE Key: v1</span>
                     <code id="settings-key-fingerprint">--</code>
                 </div>
+                <div class="setup-device-key-box hidden" id="setup-device-key-box">
+                    <p class="modal-subtitle">This browser does not have an unlocked private encryption key yet. Activate a new device key below so new messages are end-to-end encrypted (older keys stay preserved in key history).</p>
+                    <form class="profile-form" id="setup-device-key-form">
+                        <input type="password" id="setup-key-password-input" placeholder="Password (to sync key across browsers)" autocomplete="current-password">
+                        <button type="submit" id="setup-device-key-btn">Activate E2EE</button>
+                    </form>
+                </div>
             </div>
 
             <div class="settings-section">
