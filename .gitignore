@@ -2,5 +2,6 @@ node_modules/
 .env
 *.log
 uploads/
+backups/
 .vercel
 .neon

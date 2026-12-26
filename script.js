@@ -3,17 +3,36 @@
 // =====================================
 
 const authScreen = document.getElementById("auth-screen");
+const authTabsContainer = document.querySelector(".auth-tabs");
 const authError = document.getElementById("auth-error");
+const authInfo = document.getElementById("auth-info");
 const authTabs = document.querySelectorAll(".auth-tab");
 const loginForm = document.getElementById("login-form");
 const registerForm = document.getElementById("register-form");
 const loginIdentifierInput = document.getElementById("login-identifier");
 const loginPasswordInput = document.getElementById("login-password");
 const loginSubmitBtn = document.getElementById("login-submit-btn");
+const forgotPasswordLink = document.getElementById("forgot-password-link");
 const registerUsernameInput = document.getElementById("register-username");
 const registerEmailInput = document.getElementById("register-email");
 const registerPasswordInput = document.getElementById("register-password");
 const registerSubmitBtn = document.getElementById("register-submit-btn");
+const verifyEmailForm = document.getElementById("verify-email-form");
+const verifyEmailTarget = document.getElementById("verify-email-target");
+const verifyCodeInput = document.getElementById("verify-code-input");
+const verifySubmitBtn = document.getElementById("verify-submit-btn");
+const resendCodeBtn = document.getElementById("resend-code-btn");
+const backToLoginFromVerifyBtn = document.getElementById("back-to-login-from-verify-btn");
+const forgotPasswordForm = document.getElementById("forgot-password-form");
+const forgotEmailInput = document.getElementById("forgot-email-input");
+const forgotSubmitBtn = document.getElementById("forgot-submit-btn");
+const backToLoginFromForgotBtn = document.getElementById("back-to-login-from-forgot-btn");
+const resetPasswordForm = document.getElementById("reset-password-form");
+const resetEmailTarget = document.getElementById("reset-email-target");
+const resetCodeInput = document.getElementById("reset-code-input");
+const resetNewPasswordInput = document.getElementById("reset-new-password-input");
+const resetSubmitBtn = document.getElementById("reset-submit-btn");
+const backToLoginFromResetBtn = document.getElementById("back-to-login-from-reset-btn");
 
 const appContainer = document.getElementById("app-container");
 const listHeading = document.getElementById("list-heading");
@@ -32,6 +51,8 @@ const backToChatsButton = document.getElementById("back-to-chats-btn");
 
 const profileAvatar = document.getElementById("profile-avatar");
 const profileName = document.getElementById("profile-name");
+const settingsButton = document.getElementById("settings-btn");
+const mobileSettingsButton = document.getElementById("mobile-settings-btn");
 const logoutButton = document.getElementById("logout-btn");
 const mobileLogoutButton = document.getElementById("mobile-logout-btn");
 
@@ -136,6 +157,27 @@ const deleteForEveryoneBtn = document.getElementById("delete-for-everyone-btn");
 const deleteForMeBtn = document.getElementById("delete-for-me-btn");
 const cancelDeleteBtn = document.getElementById("cancel-delete-btn");
 
+const settingsModal = document.getElementById("settings-modal");
+const closeSettingsModalBtn = document.getElementById("close-settings-modal");
+const settingsUsernameEl = document.getElementById("settings-username");
+const settingsEmailEl = document.getElementById("settings-email");
+const settingsVerifiedBadge = document.getElementById("settings-verified-badge");
+const settingsKeyVersionEl = document.getElementById("settings-key-version");
+const settingsKeyFingerprintEl = document.getElementById("settings-key-fingerprint");
+const changePasswordForm = document.getElementById("change-password-form");
+const currentPasswordInput = document.getElementById("current-password-input");
+const newPasswordInput = document.getElementById("new-password-input");
+const changePasswordSubmitBtn = document.getElementById("change-password-submit-btn");
+const recoveryStatusText = document.getElementById("recovery-status-text");
+const generateRecoveryBtn = document.getElementById("generate-recovery-btn");
+const recoveryKeyDisplay = document.getElementById("recovery-key-display");
+const recoveryKeyCode = document.getElementById("recovery-key-code");
+const copyRecoveryBtn = document.getElementById("copy-recovery-btn");
+const restoreRecoveryForm = document.getElementById("restore-recovery-form");
+const recoveryCodeInput = document.getElementById("recovery-code-input");
+const restoreRecoveryBtn = document.getElementById("restore-recovery-btn");
+const logoutAllBtn = document.getElementById("logout-all-btn");
+
 const aiAssistBtn = document.getElementById("ai-assist-btn");
 const aiAssistPanel = document.getElementById("ai-assist-panel");
 const closeAiPanelBtn = document.getElementById("close-ai-panel-btn");
@@ -219,9 +261,18 @@ let callSeconds = 0;
 let offlineCallTimeout = null;
 
 const E2EE_STORAGE_PREFIX = "vynk_e2ee_keypair_";
-let identityKeys = null; // { privateKey, publicKey, publicJwk, fingerprint }
+const E2EE_KEYRING_PREFIX = "vynk_e2ee_keyring_";
+const PBKDF2_ITERATIONS = 250000;
+let identityKeyring = null; // { activeVersion, keys: { [ver]: { privateKey, publicKey, publicJwk, privateJwk, fingerprint } } }
+let identityKeys = null; // Points to activeVersion entry in identityKeyring
 let derivedKeyCache = new Map();
-let groupRoomKeyCache = new Map();
+let groupRoomKeyCache = new Map(); // key: `${convId}:${version}` -> { roomKey, rawBytes, keyVersion }
+let conversationKeyHistoryCache = new Map(); // key: convId -> Map<userId, Map<version, jwkObj>>
+let inFlightKeyHistoryPromises = new Map();
+let inFlightGroupKeyPromises = new Map();
+let pendingAuthEmail = "";
+let resendCooldownTimer = null;
+let resendCooldownSeconds = 0;
 
 
 // =====================================
@@ -258,6 +309,17 @@ function showAuthError(message) {
     }
     authError.textContent = message;
     authError.classList.remove("hidden");
+}
+
+function showAuthInfo(message) {
+    if (!authInfo) return;
+    if (!message) {
+        authInfo.textContent = "";
+        authInfo.classList.add("hidden");
+        return;
+    }
+    authInfo.textContent = message;
+    authInfo.classList.remove("hidden");
 }
 
 function updateDocumentTitleBadge() {
@@ -359,6 +421,9 @@ async function apiRequest(url, options = {}) {
     if (!response.ok) {
         const error = new Error(data.error || "Request failed.");
         error.status = response.status;
+        error.requiresVerification = Boolean(data.requiresVerification);
+        error.email = data.email || "";
+        error.data = data;
         throw error;
     }
 
@@ -403,19 +468,72 @@ function getTypingLabel(conversationId) {
 // 4. AUTHENTICATION FLOW
 // =====================================
 
-function switchAuthTab(mode) {
+function startResendCooldown(seconds = 60) {
+    if (resendCooldownTimer) {
+        clearInterval(resendCooldownTimer);
+        resendCooldownTimer = null;
+    }
+    resendCooldownSeconds = Math.max(0, Number(seconds) || 0);
+    if (!resendCodeBtn) return;
+
+    const updateBtn = () => {
+        if (resendCooldownSeconds > 0) {
+            resendCodeBtn.disabled = true;
+            resendCodeBtn.textContent = `Resend code (${resendCooldownSeconds}s)`;
+        } else {
+            resendCodeBtn.disabled = false;
+            resendCodeBtn.textContent = "Resend code";
+        }
+    };
+
+    updateBtn();
+    if (resendCooldownSeconds > 0) {
+        resendCooldownTimer = setInterval(() => {
+            resendCooldownSeconds -= 1;
+            updateBtn();
+            if (resendCooldownSeconds <= 0) {
+                clearInterval(resendCooldownTimer);
+                resendCooldownTimer = null;
+            }
+        }, 1000);
+    }
+}
+
+function switchAuthTab(mode, options = {}) {
     showAuthError("");
+    if (!options.keepInfo) {
+        showAuthInfo("");
+    }
+
+    const showTabs = mode === "login" || mode === "register";
+    if (authTabsContainer) {
+        authTabsContainer.classList.toggle("hidden", !showTabs);
+    }
     authTabs.forEach(tab => {
         tab.classList.toggle("active", tab.dataset.mode === mode);
     });
 
+    loginForm.classList.toggle("hidden", mode !== "login");
+    registerForm.classList.toggle("hidden", mode !== "register");
+    if (verifyEmailForm) verifyEmailForm.classList.toggle("hidden", mode !== "verify");
+    if (forgotPasswordForm) forgotPasswordForm.classList.toggle("hidden", mode !== "forgot");
+    if (resetPasswordForm) resetPasswordForm.classList.toggle("hidden", mode !== "reset");
+
     if (mode === "register") {
-        loginForm.classList.add("hidden");
-        registerForm.classList.remove("hidden");
         registerUsernameInput.focus();
+    } else if (mode === "verify") {
+        verifyEmailTarget.textContent = pendingAuthEmail || "your email";
+        verifyCodeInput.value = "";
+        verifyCodeInput.focus();
+    } else if (mode === "forgot") {
+        forgotEmailInput.value = pendingAuthEmail || "";
+        forgotEmailInput.focus();
+    } else if (mode === "reset") {
+        resetEmailTarget.textContent = pendingAuthEmail || "your email";
+        resetCodeInput.value = "";
+        resetNewPasswordInput.value = "";
+        resetCodeInput.focus();
     } else {
-        registerForm.classList.add("hidden");
-        loginForm.classList.remove("hidden");
         loginIdentifierInput.focus();
     }
 }
@@ -438,15 +556,22 @@ function showChatApp() {
 }
 
 function clearSession() {
+    const hadSession = Boolean(authToken || currentUser || socket || appContainer && !appContainer.classList.contains("hidden"));
     stopTypingSignal();
     stopServerlessSync();
     clearStagedAttachment();
     cancelVoiceRecording();
     closeMessageSearch();
     cleanupCallState();
+    if (settingsModal) {
+        settingsModal.classList.add("hidden");
+    }
     if (authToken) {
         fetch("/api/auth/logout", {
             method: "POST",
+            headers: {
+                Authorization: `Bearer ${authToken}`
+            },
             credentials: "same-origin",
             keepalive: true
         }).catch(() => {});
@@ -469,22 +594,30 @@ function clearSession() {
     onlineUserIds.clear();
     typingByConversation.clear();
     unreadCounts = {};
+    identityKeyring = null;
     identityKeys = null;
     derivedKeyCache.clear();
     groupRoomKeyCache.clear();
+    conversationKeyHistoryCache.clear();
+    inFlightKeyHistoryPromises.clear();
+    inFlightGroupKeyPromises.clear();
     isConnected = false;
 
+    conversationsList.innerHTML = "";
+    messagesContainer.innerHTML = "";
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    showAuthScreen();
+    if (hadSession || authScreen.classList.contains("hidden")) {
+        showAuthScreen();
+    }
 }
 
-async function completeSignIn(token, user) {
+async function completeSignIn(token, user, plaintextSecret = null) {
     authToken = token;
     currentUser = user;
     sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
 
     showChatApp();
-    await ensureIdentityKeyPair(user.id);
+    await ensureIdentityKeyring(user, plaintextSecret);
     await loadConversations();
     connectSocket();
 }
@@ -520,68 +653,357 @@ async function computeJwkFingerprint(jwk) {
         .toUpperCase();
 }
 
-async function ensureIdentityKeyPair(userId) {
-    if (!window.crypto || !window.crypto.subtle) {
+async function generateExportableIdentityPair() {
+    const keyPair = await crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-256" },
+        true,
+        ["deriveKey", "deriveBits"]
+    );
+    const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+    const privateJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
+    const fingerprint = await computeJwkFingerprint(publicJwk);
+    return { publicJwk, privateJwk, fingerprint };
+}
+
+async function importIdentityKeyVersion(publicJwk, privateJwk) {
+    const privateKey = await crypto.subtle.importKey(
+        "jwk",
+        privateJwk,
+        { name: "ECDH", namedCurve: "P-256" },
+        false,
+        ["deriveKey", "deriveBits"]
+    );
+    const publicKey = await crypto.subtle.importKey(
+        "jwk",
+        publicJwk,
+        { name: "ECDH", namedCurve: "P-256" },
+        true,
+        []
+    );
+    const fingerprint = await computeJwkFingerprint(publicJwk);
+    return { privateKey, publicKey, publicJwk, privateJwk, fingerprint };
+}
+
+function serializeKeyringData(keyring) {
+    if (!keyring || !keyring.keys) return null;
+    const keys = {};
+    for (const [ver, entry] of Object.entries(keyring.keys)) {
+        if (entry?.publicJwk && entry?.privateJwk) {
+            keys[String(ver)] = {
+                publicJwk: entry.publicJwk,
+                privateJwk: entry.privateJwk,
+                fingerprint: entry.fingerprint || ""
+            };
+        }
+    }
+    return {
+        activeVersion: Number(keyring.activeVersion) || 1,
+        keys
+    };
+}
+
+function persistKeyringToStorage(userId, keyring) {
+    const serialized = serializeKeyringData(keyring);
+    if (!serialized || Object.keys(serialized.keys).length === 0) return;
+    localStorage.setItem(`${E2EE_KEYRING_PREFIX}${userId}`, JSON.stringify(serialized));
+    const activeEntry = serialized.keys[String(serialized.activeVersion)];
+    if (activeEntry) {
+        localStorage.setItem(`${E2EE_STORAGE_PREFIX}${userId}`, JSON.stringify({
+            publicJwk: activeEntry.publicJwk,
+            privateJwk: activeEntry.privateJwk
+        }));
+    }
+}
+
+async function deriveWrappingKey(secret, saltBytes, iterations = PBKDF2_ITERATIONS) {
+    const baseKey = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(String(secret)),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+    );
+    return crypto.subtle.deriveKey(
+        {
+            name: "PBKDF2",
+            salt: saltBytes,
+            iterations,
+            hash: "SHA-256"
+        },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+    );
+}
+
+async function wrapKeyringWithSecret(keyringObj, secret) {
+    const serializable = keyringObj?.keys?.[1]?.privateKey || Object.values(keyringObj?.keys || {})[0]?.privateKey
+        ? serializeKeyringData(keyringObj)
+        : keyringObj;
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const wrappingKey = await deriveWrappingKey(secret, salt, PBKDF2_ITERATIONS);
+    const cipherBuffer = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv },
+        wrappingKey,
+        new TextEncoder().encode(JSON.stringify(serializable))
+    );
+    return JSON.stringify({
+        v: 1,
+        alg: "PBKDF2-SHA256-AES-GCM-256",
+        iter: PBKDF2_ITERATIONS,
+        salt: bytesToBase64(salt),
+        iv: bytesToBase64(iv),
+        ciphertext: bytesToBase64(new Uint8Array(cipherBuffer))
+    });
+}
+
+async function unwrapKeyringWithSecret(bundleJson, secret) {
+    if (!bundleJson || !secret) return null;
+    const parsed = typeof bundleJson === "string" ? JSON.parse(bundleJson) : bundleJson;
+    if (!parsed || !parsed.salt || !parsed.iv || !parsed.ciphertext) return null;
+    const wrappingKey = await deriveWrappingKey(
+        secret,
+        base64ToBytes(parsed.salt),
+        Number(parsed.iter) || PBKDF2_ITERATIONS
+    );
+    const plainBuffer = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: base64ToBytes(parsed.iv) },
+        wrappingKey,
+        base64ToBytes(parsed.ciphertext)
+    );
+    const payload = JSON.parse(new TextDecoder().decode(plainBuffer));
+    if (!payload || !payload.keys || typeof payload.keys !== "object") {
+        return null;
+    }
+    return payload;
+}
+
+async function buildImportedKeyring(rawKeyring) {
+    const keys = {};
+    const versions = [];
+    for (const [verStr, entry] of Object.entries(rawKeyring?.keys || {})) {
+        const ver = Number(verStr);
+        if (!Number.isInteger(ver) || ver <= 0 || !entry?.publicJwk || !entry?.privateJwk) continue;
+        keys[String(ver)] = await importIdentityKeyVersion(entry.publicJwk, entry.privateJwk);
+        versions.push(ver);
+    }
+    if (versions.length === 0) return null;
+    versions.sort((a, b) => a - b);
+    const requestedActive = Number(rawKeyring.activeVersion);
+    const activeVersion = keys[String(requestedActive)] ? requestedActive : versions[versions.length - 1];
+    return { activeVersion, keys };
+}
+
+function readLocalRawKeyring(userId, serverKeyVersion = 1) {
+    const ringRaw = localStorage.getItem(`${E2EE_KEYRING_PREFIX}${userId}`);
+    if (ringRaw) {
+        try {
+            const parsed = JSON.parse(ringRaw);
+            if (parsed?.keys && Object.keys(parsed.keys).length > 0) {
+                return parsed;
+            }
+        } catch {
+            // Fall through to legacy single-key slot
+        }
+    }
+
+    const legacyRaw = localStorage.getItem(`${E2EE_STORAGE_PREFIX}${userId}`);
+    if (legacyRaw) {
+        try {
+            const parsed = JSON.parse(legacyRaw);
+            if (parsed?.publicJwk && parsed?.privateJwk) {
+                const ver = Math.max(1, Number(serverKeyVersion) || 1);
+                return {
+                    activeVersion: ver,
+                    keys: {
+                        [String(ver)]: {
+                            publicJwk: parsed.publicJwk,
+                            privateJwk: parsed.privateJwk
+                        }
+                    }
+                };
+            }
+        } catch {
+            // Ignore malformed local storage
+        }
+    }
+
+    return null;
+}
+
+async function ensureIdentityKeyring(user, plaintextSecret = null) {
+    if (!window.crypto || !window.crypto.subtle || !user?.id) {
         return null;
     }
 
     try {
-        const storageKey = `${E2EE_STORAGE_PREFIX}${userId}`;
-        const savedRaw = localStorage.getItem(storageKey);
-        let publicJwk;
-        let privateJwk;
+        const serverVer = Math.max(1, Number(user.keyVersion) || 1);
+        const mergedKeys = {};
+        let resolvedActiveVer = serverVer;
+        let bundleUnwrapFailed = false;
 
-        if (savedRaw) {
-            const parsed = JSON.parse(savedRaw);
-            publicJwk = parsed.publicJwk;
-            privateJwk = parsed.privateJwk;
-        } else {
-            const keyPair = await crypto.subtle.generateKey(
-                { name: "ECDH", namedCurve: "P-256" },
-                true,
-                ["deriveKey", "deriveBits"]
-            );
-            publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
-            privateJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
-            localStorage.setItem(storageKey, JSON.stringify({ publicJwk, privateJwk }));
+        const localRaw = readLocalRawKeyring(user.id, serverVer);
+        if (localRaw?.keys) {
+            for (const [ver, entry] of Object.entries(localRaw.keys)) {
+                if (entry?.publicJwk && entry?.privateJwk) {
+                    mergedKeys[String(ver)] = entry;
+                }
+            }
+            if (Number(localRaw.activeVersion)) {
+                resolvedActiveVer = Number(localRaw.activeVersion);
+            }
         }
 
-        const privateKey = await crypto.subtle.importKey(
-            "jwk",
-            privateJwk,
-            { name: "ECDH", namedCurve: "P-256" },
-            false,
-            ["deriveKey", "deriveBits"]
-        );
-        const publicKey = await crypto.subtle.importKey(
-            "jwk",
-            publicJwk,
-            { name: "ECDH", namedCurve: "P-256" },
-            true,
-            []
-        );
-        const fingerprint = await computeJwkFingerprint(publicJwk);
+        if (user.encryptedKeyBundle && plaintextSecret) {
+            try {
+                const serverRaw = await unwrapKeyringWithSecret(user.encryptedKeyBundle, plaintextSecret);
+                if (serverRaw?.keys) {
+                    for (const [ver, entry] of Object.entries(serverRaw.keys)) {
+                        if (entry?.publicJwk && entry?.privateJwk) {
+                            mergedKeys[String(ver)] = entry;
+                        }
+                    }
+                    if (Number(serverRaw.activeVersion)) {
+                        resolvedActiveVer = Number(serverRaw.activeVersion);
+                    }
+                }
+            } catch {
+                bundleUnwrapFailed = true;
+            }
+        }
 
-        identityKeys = { privateKey, publicKey, publicJwk, fingerprint };
+        // Case 1: Brand new user or server has no public key registered yet
+        if (!user.publicKeyJwk) {
+            if (Object.keys(mergedKeys).length === 0) {
+                const pair = await generateExportableIdentityPair();
+                mergedKeys["1"] = { publicJwk: pair.publicJwk, privateJwk: pair.privateJwk, fingerprint: pair.fingerprint };
+                resolvedActiveVer = 1;
+            }
+            const activeEntry = mergedKeys[String(resolvedActiveVer)] || Object.values(mergedKeys)[0];
+            identityKeyring = await buildImportedKeyring({ activeVersion: resolvedActiveVer, keys: mergedKeys });
+            identityKeys = identityKeyring?.keys?.[String(identityKeyring.activeVersion)] || null;
+            if (identityKeyring) {
+                persistKeyringToStorage(user.id, identityKeyring);
+                let encryptedKeyBundle = null;
+                if (plaintextSecret) {
+                    encryptedKeyBundle = await wrapKeyringWithSecret(identityKeyring, plaintextSecret);
+                }
+                const pubRes = await apiRequest("/api/keys/public", {
+                    method: "PUT",
+                    body: JSON.stringify({
+                        publicKeyJwk: activeEntry.publicJwk,
+                        ...(encryptedKeyBundle ? { encryptedKeyBundle } : {})
+                    })
+                }).catch(() => null);
+                if (pubRes?.keyVersion) {
+                    currentUser.keyVersion = pubRes.keyVersion;
+                    currentUser.publicKeyJwk = pubRes.publicKeyJwk;
+                    currentUser.keyFingerprint = pubRes.keyFingerprint;
+                }
+            }
+            return identityKeys;
+        }
 
-        await apiRequest("/api/keys/public", {
-            method: "PUT",
-            body: JSON.stringify({ publicKeyJwk: publicJwk })
-        }).catch(() => {});
+        // Case 2: Server has a public key and we have matching or partial keys locally / from server bundle
+        if (Object.keys(mergedKeys).length > 0) {
+            // Pick the version whose fingerprint matches server if present
+            if (user.keyFingerprint) {
+                for (const [ver, entry] of Object.entries(mergedKeys)) {
+                    const fp = entry.fingerprint || await computeJwkFingerprint(entry.publicJwk);
+                    if (fp === user.keyFingerprint) {
+                        resolvedActiveVer = Number(ver);
+                    }
+                }
+            }
+            if (!mergedKeys[String(resolvedActiveVer)]) {
+                const numericVers = Object.keys(mergedKeys).map(Number).filter(n => n > 0).sort((a, b) => a - b);
+                resolvedActiveVer = numericVers[numericVers.length - 1] || 1;
+            }
 
-        return identityKeys;
+            identityKeyring = await buildImportedKeyring({ activeVersion: resolvedActiveVer, keys: mergedKeys });
+            identityKeys = identityKeyring?.keys?.[String(identityKeyring.activeVersion)] || null;
+            if (identityKeyring) {
+                persistKeyringToStorage(user.id, identityKeyring);
+                // Upgrade legacy account without server encryptedKeyBundle automatically on login!
+                if (plaintextSecret && (!user.encryptedKeyBundle || bundleUnwrapFailed)) {
+                    const encryptedKeyBundle = await wrapKeyringWithSecret(identityKeyring, plaintextSecret);
+                    await apiRequest("/api/keys/backup", {
+                        method: "PUT",
+                        body: JSON.stringify({ encryptedKeyBundle })
+                    }).then(() => {
+                        currentUser.encryptedKeyBundle = encryptedKeyBundle;
+                    }).catch(() => {});
+                }
+            }
+            return identityKeys;
+        }
+
+        // Case 3: Fresh browser with server public key, but missing/unwrapped bundle (e.g., password was reset or legacy account from another device)
+        identityKeyring = null;
+        identityKeys = null;
+        if (bundleUnwrapFailed || user.recoveryKeyBundle) {
+            setTimeout(() => {
+                showToast("Open ⚙️ Settings to restore your E2EE recovery key for older messages, or create a new device key.");
+            }, 600);
+        }
+        return null;
     } catch {
         return null;
     }
 }
 
-async function deriveDirectAesKey(saltInfo, partnerPublicKeyJwkInput) {
-    if (!identityKeys || !partnerPublicKeyJwkInput) return null;
+async function rotateIdentityKeyPair(passwordOrNull = null) {
+    const pair = await generateExportableIdentityPair();
+    const res = await apiRequest("/api/keys/public", {
+        method: "PUT",
+        body: JSON.stringify({
+            publicKeyJwk: pair.publicJwk,
+            rotate: true
+        })
+    });
+    const newVer = Math.max(1, Number(res.keyVersion) || ((identityKeyring?.activeVersion || 0) + 1));
+    const existingRaw = identityKeyring ? serializeKeyringData(identityKeyring) : { activeVersion: newVer, keys: {} };
+    existingRaw.keys[String(newVer)] = {
+        publicJwk: pair.publicJwk,
+        privateJwk: pair.privateJwk,
+        fingerprint: pair.fingerprint
+    };
+    existingRaw.activeVersion = newVer;
+
+    identityKeyring = await buildImportedKeyring(existingRaw);
+    identityKeys = identityKeyring.keys[String(identityKeyring.activeVersion)];
+    persistKeyringToStorage(currentUser.id, identityKeyring);
+    derivedKeyCache.clear();
+    conversationKeyHistoryCache.clear();
+
+    currentUser.publicKeyJwk = res.publicKeyJwk;
+    currentUser.keyFingerprint = res.keyFingerprint;
+    currentUser.keyVersion = newVer;
+
+    if (passwordOrNull) {
+        const encryptedKeyBundle = await wrapKeyringWithSecret(identityKeyring, passwordOrNull);
+        await apiRequest("/api/keys/backup", {
+            method: "PUT",
+            body: JSON.stringify({ encryptedKeyBundle })
+        });
+        currentUser.encryptedKeyBundle = encryptedKeyBundle;
+    }
+    return identityKeys;
+}
+
+async function deriveDirectAesKey(saltInfo, partnerPublicKeyJwkInput, myKeyVersion = null) {
+    if (!identityKeyring) return null;
+
+    const chosenVer = Number(myKeyVersion) || identityKeyring.activeVersion;
+    const myEntry = identityKeyring.keys[String(chosenVer)] || identityKeys;
+    if (!myEntry || !partnerPublicKeyJwkInput) return null;
 
     const jwkObj = typeof partnerPublicKeyJwkInput === "string"
         ? JSON.parse(partnerPublicKeyJwkInput)
         : partnerPublicKeyJwkInput;
-    const cacheKey = `${saltInfo}:${jwkObj.x}:${jwkObj.y}`;
+    const cacheKey = `${saltInfo}:v${chosenVer}:${jwkObj.x}:${jwkObj.y}`;
     if (derivedKeyCache.has(cacheKey)) {
         return derivedKeyCache.get(cacheKey);
     }
@@ -596,7 +1018,7 @@ async function deriveDirectAesKey(saltInfo, partnerPublicKeyJwkInput) {
 
     const sharedBits = await crypto.subtle.deriveBits(
         { name: "ECDH", public: partnerPub },
-        identityKeys.privateKey,
+        myEntry.privateKey,
         256
     );
 
@@ -625,81 +1047,240 @@ async function deriveDirectAesKey(saltInfo, partnerPublicKeyJwkInput) {
     return aesKey;
 }
 
-async function getConversationAesKey(conv, allowCreateGroupKey = false) {
-    if (!conv || !identityKeys) return null;
+async function getConversationKeyHistoryMap(conversationId) {
+    const convId = Number(conversationId);
+    if (!convId) return new Map();
+    if (conversationKeyHistoryCache.has(convId)) {
+        return conversationKeyHistoryCache.get(convId);
+    }
+    if (inFlightKeyHistoryPromises.has(convId)) {
+        return inFlightKeyHistoryPromises.get(convId);
+    }
 
-    if (!conv.isGroup) {
-        let partnerJwk = conv.partnerPublicKeyJwk;
-        if (!partnerJwk && conv.partnerId) {
-            try {
-                const keyRes = await apiRequest(`/api/users/${conv.partnerId}/public-key`);
-                if (keyRes.publicKeyJwk) {
-                    partnerJwk = keyRes.publicKeyJwk;
-                    conv.partnerPublicKeyJwk = keyRes.publicKeyJwk;
-                    conv.partnerKeyFingerprint = keyRes.keyFingerprint;
-                }
-            } catch {
-                // Ignore key lookup failure
+    const promise = (async () => {
+        try {
+            const res = await apiRequest(`/api/conversations/${convId}/key-history`);
+            const userMap = new Map();
+            for (const row of (res.history || [])) {
+                const uid = Number(row.userId);
+                const ver = Number(row.keyVersion) || 1;
+                if (!userMap.has(uid)) userMap.set(uid, new Map());
+                const jwk = typeof row.publicKeyJwk === "string" ? JSON.parse(row.publicKeyJwk) : row.publicKeyJwk;
+                userMap.get(uid).set(ver, { jwk, fingerprint: row.keyFingerprint || null, keyVersion: ver });
+            }
+            conversationKeyHistoryCache.set(convId, userMap);
+            return userMap;
+        } catch {
+            return new Map();
+        } finally {
+            inFlightKeyHistoryPromises.delete(convId);
+        }
+    })();
+
+    inFlightKeyHistoryPromises.set(convId, promise);
+    return promise;
+}
+
+async function unwrapGroupKeyRecord(convId, keyRecord) {
+    if (!keyRecord || !keyRecord.senderPublicKeyJwk || !identityKeyring) return null;
+
+    const myVersions = [
+        identityKeyring.activeVersion,
+        ...Object.keys(identityKeyring.keys).map(Number).filter(v => v !== identityKeyring.activeVersion).sort((a, b) => b - a)
+    ];
+
+    const senderId = Number(keyRecord.senderId);
+    const candidateSenderJwks = [];
+    if (senderId === Number(currentUser.id)) {
+        for (const ver of myVersions) {
+            if (identityKeyring.keys[String(ver)]?.publicJwk) {
+                candidateSenderJwks.push(identityKeyring.keys[String(ver)].publicJwk);
             }
         }
-        if (!partnerJwk) return null;
-        return deriveDirectAesKey(`dm-${conv.conversationId}`, partnerJwk);
     }
+    candidateSenderJwks.push(keyRecord.senderPublicKeyJwk);
 
-    if (groupRoomKeyCache.has(conv.conversationId)) {
-        return groupRoomKeyCache.get(conv.conversationId);
-    }
-
-    try {
-        const res = await apiRequest(`/api/conversations/${conv.conversationId}/keys/me`);
-        if (res.key && res.key.senderPublicKeyJwk) {
-            const senderId = Number(res.key.senderId);
-            let senderJwk = res.key.senderPublicKeyJwk;
-            if (senderId === Number(currentUser.id)) {
-                senderJwk = identityKeys.publicJwk;
+    // Try fast path first, then fall back to sender's key history
+    for (const myVer of myVersions) {
+        for (const sJwk of candidateSenderJwks) {
+            try {
+                const wrapKey = await deriveDirectAesKey(`group-wrap-${convId}`, sJwk, myVer);
+                const rawRoomKey = await crypto.subtle.decrypt(
+                    { name: "AES-GCM", iv: base64ToBytes(keyRecord.iv) },
+                    wrapKey,
+                    base64ToBytes(keyRecord.encryptedKey)
+                );
+                const roomKey = await crypto.subtle.importKey(
+                    "raw",
+                    rawRoomKey,
+                    { name: "AES-GCM", length: 256 },
+                    false,
+                    ["encrypt", "decrypt"]
+                );
+                return { roomKey, rawBytes: new Uint8Array(rawRoomKey), keyVersion: Number(keyRecord.keyVersion) || 1 };
+            } catch {
+                // Try next key pair combination
             }
-            const wrapKey = await deriveDirectAesKey(`group-wrap-${conv.conversationId}`, senderJwk);
-            const rawRoomKey = await crypto.subtle.decrypt(
-                { name: "AES-GCM", iv: base64ToBytes(res.key.iv) },
-                wrapKey,
-                base64ToBytes(res.key.encryptedKey)
-            );
-            const roomKey = await crypto.subtle.importKey(
-                "raw",
-                rawRoomKey,
+        }
+    }
+
+    const historyMap = await getConversationKeyHistoryMap(convId);
+    const senderVersions = historyMap.get(senderId);
+    if (senderVersions) {
+        for (const myVer of myVersions) {
+            for (const entry of senderVersions.values()) {
+                try {
+                    const wrapKey = await deriveDirectAesKey(`group-wrap-${convId}`, entry.jwk, myVer);
+                    const rawRoomKey = await crypto.subtle.decrypt(
+                        { name: "AES-GCM", iv: base64ToBytes(keyRecord.iv) },
+                        wrapKey,
+                        base64ToBytes(keyRecord.encryptedKey)
+                    );
+                    const roomKey = await crypto.subtle.importKey(
+                        "raw",
+                        rawRoomKey,
+                        { name: "AES-GCM", length: 256 },
+                        false,
+                        ["encrypt", "decrypt"]
+                    );
+                    return { roomKey, rawBytes: new Uint8Array(rawRoomKey), keyVersion: Number(keyRecord.keyVersion) || 1 };
+                } catch {
+                    // Continue searching
+                }
+            }
+        }
+    }
+
+    return null;
+}
+
+async function getLatestCachedGroupEntry(convId) {
+    let best = null;
+    for (const [k, entry] of groupRoomKeyCache.entries()) {
+        if (k.startsWith(`${convId}:`)) {
+            if (!best || entry.keyVersion > best.keyVersion) {
+                best = entry;
+            }
+        }
+    }
+    return best;
+}
+
+async function getGroupRoomKeyEntry(conv, requestedVersion = null, allowCreate = false) {
+    if (!conv || !identityKeys) return null;
+    const convId = Number(conv.conversationId);
+    const targetVer = requestedVersion ? Number(requestedVersion) : null;
+
+    if (targetVer) {
+        const cached = groupRoomKeyCache.get(`${convId}:${targetVer}`);
+        if (cached) return cached;
+    } else if (!allowCreate || await getLatestCachedGroupEntry(convId)) {
+        const latest = await getLatestCachedGroupEntry(convId);
+        if (latest) return latest;
+    }
+
+    const inflightKey = `${convId}:${targetVer || "latest"}:${allowCreate ? "create" : "read"}`;
+    if (inFlightGroupKeyPromises.has(inflightKey)) {
+        return inFlightGroupKeyPromises.get(inflightKey);
+    }
+
+    const promise = (async () => {
+        try {
+            const url = targetVer
+                ? `/api/conversations/${convId}/keys/me?version=${targetVer}`
+                : `/api/conversations/${convId}/keys/me`;
+            const res = await apiRequest(url).catch(() => null);
+            const allRecords = Array.isArray(res?.keys) ? res.keys : (res?.key ? [res.key] : []);
+            for (const rec of allRecords) {
+                const unwrapped = await unwrapGroupKeyRecord(convId, rec);
+                if (unwrapped) {
+                    groupRoomKeyCache.set(`${convId}:${unwrapped.keyVersion}`, unwrapped);
+                }
+            }
+
+            if (targetVer && groupRoomKeyCache.has(`${convId}:${targetVer}`)) {
+                return groupRoomKeyCache.get(`${convId}:${targetVer}`);
+            }
+            const afterFetch = await getLatestCachedGroupEntry(convId);
+            if (afterFetch) return afterFetch;
+
+            if (!allowCreate || targetVer) return null;
+
+            const members = conv.members || [];
+            const membersWithKeys = members.filter(m => Boolean(m.publicKeyJwk));
+            if (membersWithKeys.length === 0 || members.some(m => !m.publicKeyJwk)) {
+                return null;
+            }
+
+            const roomKey = await crypto.subtle.generateKey(
                 { name: "AES-GCM", length: 256 },
-                false,
+                true,
                 ["encrypt", "decrypt"]
             );
-            groupRoomKeyCache.set(conv.conversationId, roomKey);
-            return roomKey;
+            const rawRoomKey = await crypto.subtle.exportKey("raw", roomKey);
+            const wrappedEntries = [];
+            for (const member of membersWithKeys) {
+                const wrapKey = await deriveDirectAesKey(`group-wrap-${convId}`, member.publicKeyJwk, identityKeyring.activeVersion);
+                const iv = crypto.getRandomValues(new Uint8Array(12));
+                const ciphertext = await crypto.subtle.encrypt(
+                    { name: "AES-GCM", iv },
+                    wrapKey,
+                    rawRoomKey
+                );
+                wrappedEntries.push({
+                    userId: member.id,
+                    encryptedKey: bytesToBase64(new Uint8Array(ciphertext)),
+                    iv: bytesToBase64(iv)
+                });
+            }
+
+            const createRes = await apiRequest(`/api/conversations/${convId}/keys`, {
+                method: "POST",
+                body: JSON.stringify({ keys: wrappedEntries, keyVersion: 1, onlyIfMissing: true })
+            });
+
+            if (createRes && createRes.created === false) {
+                const retryRes = await apiRequest(`/api/conversations/${convId}/keys/me?version=1`).catch(() => null);
+                if (retryRes?.key) {
+                    const unwrapped = await unwrapGroupKeyRecord(convId, retryRes.key);
+                    if (unwrapped) {
+                        groupRoomKeyCache.set(`${convId}:${unwrapped.keyVersion}`, unwrapped);
+                        return unwrapped;
+                    }
+                }
+            }
+
+            const entry = { roomKey, rawBytes: new Uint8Array(rawRoomKey), keyVersion: 1 };
+            groupRoomKeyCache.set(`${convId}:1`, entry);
+            return entry;
+        } catch {
+            return null;
+        } finally {
+            inFlightGroupKeyPromises.delete(inflightKey);
         }
-    } catch {
-        // Fall through to creating group key if allowed
-    }
+    })();
 
-    if (!allowCreateGroupKey) return null;
+    inFlightGroupKeyPromises.set(inflightKey, promise);
+    return promise;
+}
 
-    const members = conv.members || [];
-    if (members.length === 0 || members.some(m => !m.publicKeyJwk)) {
-        return null;
-    }
+async function syncGroupKeyToMembers(conv) {
+    if (!conv || !conv.isGroup || !identityKeys) return;
+    const convId = Number(conv.conversationId);
+    const entry = await getGroupRoomKeyEntry(conv, null, true);
+    if (!entry || !entry.rawBytes) return;
 
-    const roomKey = await crypto.subtle.generateKey(
-        { name: "AES-GCM", length: 256 },
-        true,
-        ["encrypt", "decrypt"]
-    );
-    const rawRoomKey = await crypto.subtle.exportKey("raw", roomKey);
+    const membersWithKeys = (conv.members || []).filter(m => Boolean(m.publicKeyJwk));
+    if (membersWithKeys.length === 0) return;
 
     const wrappedEntries = [];
-    for (const member of members) {
-        const wrapKey = await deriveDirectAesKey(`group-wrap-${conv.conversationId}`, member.publicKeyJwk);
+    for (const member of membersWithKeys) {
+        const wrapKey = await deriveDirectAesKey(`group-wrap-${convId}`, member.publicKeyJwk, identityKeyring.activeVersion);
         const iv = crypto.getRandomValues(new Uint8Array(12));
         const ciphertext = await crypto.subtle.encrypt(
             { name: "AES-GCM", iv },
             wrapKey,
-            rawRoomKey
+            entry.rawBytes
         );
         wrappedEntries.push({
             userId: member.id,
@@ -708,36 +1289,162 @@ async function getConversationAesKey(conv, allowCreateGroupKey = false) {
         });
     }
 
-    await apiRequest(`/api/conversations/${conv.conversationId}/keys`, {
+    await apiRequest(`/api/conversations/${convId}/keys`, {
         method: "POST",
-        body: JSON.stringify({ keys: wrappedEntries })
-    });
-
-    groupRoomKeyCache.set(conv.conversationId, roomKey);
-    return roomKey;
+        body: JSON.stringify({
+            keys: wrappedEntries,
+            keyVersion: entry.keyVersion,
+            onlyIfMissing: false
+        })
+    }).catch(() => {});
 }
 
 async function encryptTextForConversation(conv, plaintext) {
-    const aesKey = await getConversationAesKey(conv, true);
-    if (!aesKey) return null;
+    if (!conv || !identityKeys || !identityKeyring) return null;
+
+    if (!conv.isGroup) {
+        let partnerJwk = conv.partnerPublicKeyJwk;
+        let partnerVer = Number(conv.partnerKeyVersion) || 1;
+        let partnerFp = conv.partnerKeyFingerprint || null;
+
+        if (!partnerJwk && conv.partnerId) {
+            try {
+                const keyRes = await apiRequest(`/api/users/${conv.partnerId}/public-key`);
+                if (keyRes.publicKeyJwk) {
+                    partnerJwk = keyRes.publicKeyJwk;
+                    partnerVer = Number(keyRes.keyVersion) || 1;
+                    partnerFp = keyRes.keyFingerprint || null;
+                    conv.partnerPublicKeyJwk = keyRes.publicKeyJwk;
+                    conv.partnerKeyFingerprint = partnerFp;
+                    conv.partnerKeyVersion = partnerVer;
+                }
+            } catch {
+                return null;
+            }
+        }
+        if (!partnerJwk) return null;
+
+        const myVer = identityKeyring.activeVersion;
+        const aesKey = await deriveDirectAesKey(`dm-${conv.conversationId}`, partnerJwk, myVer);
+        if (!aesKey) return null;
+
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const cipherBuffer = await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv },
+            aesKey,
+            new TextEncoder().encode(plaintext)
+        );
+
+        return {
+            isEncrypted: true,
+            encryptedPayload: {
+                v: 2,
+                alg: "ECDH-P256-AES-GCM-256",
+                iv: bytesToBase64(iv),
+                ciphertext: bytesToBase64(new Uint8Array(cipherBuffer)),
+                senderKeyVersion: myVer,
+                recipientKeyVersion: partnerVer,
+                senderKeyFingerprint: identityKeys.fingerprint,
+                ...(partnerFp ? { recipientKeyFingerprint: partnerFp } : {})
+            }
+        };
+    }
+
+    const groupEntry = await getGroupRoomKeyEntry(conv, null, true);
+    if (!groupEntry?.roomKey) return null;
 
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const encoded = new TextEncoder().encode(plaintext);
     const cipherBuffer = await crypto.subtle.encrypt(
         { name: "AES-GCM", iv },
-        aesKey,
-        encoded
+        groupEntry.roomKey,
+        new TextEncoder().encode(plaintext)
     );
 
     return {
         isEncrypted: true,
         encryptedPayload: {
-            v: 1,
+            v: 2,
             alg: "ECDH-P256-AES-GCM-256",
             iv: bytesToBase64(iv),
-            ciphertext: bytesToBase64(new Uint8Array(cipherBuffer))
+            ciphertext: bytesToBase64(new Uint8Array(cipherBuffer)),
+            groupKeyVersion: groupEntry.keyVersion
         }
     };
+}
+
+async function tryDecryptDirectPayload(payload, msg, conv) {
+    if (!identityKeyring || !conv) return null;
+
+    const ivBytes = base64ToBytes(payload.iv);
+    const cipherBytes = base64ToBytes(payload.ciphertext);
+    const saltInfo = `dm-${conv.conversationId}`;
+    const isSentByMe = Number(msg.senderId) === Number(currentUser.id);
+
+    const hintedMyVer = isSentByMe ? payload.senderKeyVersion : payload.recipientKeyVersion;
+    const hintedPeerVer = isSentByMe ? payload.recipientKeyVersion : payload.senderKeyVersion;
+    const hintedPeerFp = isSentByMe ? payload.recipientKeyFingerprint : payload.senderKeyFingerprint;
+
+    const attempt = async (myVer, peerJwk) => {
+        if (!myVer || !peerJwk || !identityKeyring.keys[String(myVer)]) return null;
+        try {
+            const aesKey = await deriveDirectAesKey(saltInfo, peerJwk, myVer);
+            if (!aesKey) return null;
+            const plainBuffer = await crypto.subtle.decrypt(
+                { name: "AES-GCM", iv: ivBytes },
+                aesKey,
+                cipherBytes
+            );
+            return new TextDecoder().decode(plainBuffer);
+        } catch {
+            return null;
+        }
+    };
+
+    // Fast path: active key / conversation partner key
+    if (conv.partnerPublicKeyJwk) {
+        const directText = await attempt(hintedMyVer || identityKeyring.activeVersion, conv.partnerPublicKeyJwk);
+        if (directText !== null) return directText;
+    }
+
+    // Load historical keys for this conversation and try hinted then exhaustive combinations
+    const historyMap = await getConversationKeyHistoryMap(conv.conversationId);
+    const partnerHist = historyMap.get(Number(conv.partnerId));
+    const partnerCandidates = [];
+    if (partnerHist) {
+        if (hintedPeerVer && partnerHist.has(Number(hintedPeerVer))) {
+            partnerCandidates.push(partnerHist.get(Number(hintedPeerVer)).jwk);
+        }
+        if (hintedPeerFp) {
+            for (const entry of partnerHist.values()) {
+                if (entry.fingerprint === hintedPeerFp) partnerCandidates.push(entry.jwk);
+            }
+        }
+        for (const entry of partnerHist.values()) {
+            partnerCandidates.push(entry.jwk);
+        }
+    }
+    if (conv.partnerPublicKeyJwk) {
+        partnerCandidates.push(conv.partnerPublicKeyJwk);
+    }
+
+    const myVersions = [];
+    if (hintedMyVer && identityKeyring.keys[String(hintedMyVer)]) {
+        myVersions.push(Number(hintedMyVer));
+    }
+    myVersions.push(identityKeyring.activeVersion);
+    for (const vStr of Object.keys(identityKeyring.keys)) {
+        const vNum = Number(vStr);
+        if (!myVersions.includes(vNum)) myVersions.push(vNum);
+    }
+
+    for (const myVer of myVersions) {
+        for (const pJwk of partnerCandidates) {
+            const plain = await attempt(myVer, pJwk);
+            if (plain !== null) return plain;
+        }
+    }
+
+    return null;
 }
 
 async function decryptMessageRecord(msg, conv) {
@@ -745,21 +1452,44 @@ async function decryptMessageRecord(msg, conv) {
         return msg;
     }
 
+    if (!identityKeyring) {
+        msg.text = "🔒 Encrypted message (open ⚙️ Settings to restore your key)";
+        return msg;
+    }
+
     try {
         const payload = typeof msg.encryptedPayload === "string"
             ? JSON.parse(msg.encryptedPayload)
             : msg.encryptedPayload;
-        const aesKey = await getConversationAesKey(conv, false);
-        if (!aesKey) {
-            msg.text = "🔒 Encrypted message (waiting for key)";
+
+        if (!payload?.iv || !payload?.ciphertext) {
+            msg.text = "🔒 Unable to decrypt message on this browser";
             return msg;
         }
-        const plainBuffer = await crypto.subtle.decrypt(
-            { name: "AES-GCM", iv: base64ToBytes(payload.iv) },
-            aesKey,
-            base64ToBytes(payload.ciphertext)
-        );
-        msg.text = new TextDecoder().decode(plainBuffer);
+
+        if (conv?.isGroup) {
+            const targetVer = Number(payload.groupKeyVersion) || null;
+            const entry = await getGroupRoomKeyEntry(conv, targetVer, false);
+            if (!entry?.roomKey) {
+                msg.text = "🔒 Encrypted message (waiting for group key)";
+                return msg;
+            }
+            const plainBuffer = await crypto.subtle.decrypt(
+                { name: "AES-GCM", iv: base64ToBytes(payload.iv) },
+                entry.roomKey,
+                base64ToBytes(payload.ciphertext)
+            );
+            msg.text = new TextDecoder().decode(plainBuffer);
+            return msg;
+        }
+
+        const directPlain = await tryDecryptDirectPayload(payload, msg, conv);
+        if (directPlain !== null) {
+            msg.text = directPlain;
+            return msg;
+        }
+
+        msg.text = "🔒 Unable to decrypt message on this browser";
     } catch {
         msg.text = "🔒 Unable to decrypt message on this browser";
     }
@@ -768,8 +1498,32 @@ async function decryptMessageRecord(msg, conv) {
 
 async function decryptMessagesList(messages, conv) {
     if (!Array.isArray(messages) || messages.length === 0) return messages;
+    if (conv && identityKeyring) {
+        if (conv.isGroup) {
+            await getGroupRoomKeyEntry(conv, null, false);
+        } else {
+            await getConversationKeyHistoryMap(conv.conversationId);
+        }
+    }
     await Promise.all(messages.map(msg => decryptMessageRecord(msg, conv)));
     return messages;
+}
+
+async function decryptSidebarPreviews(convs) {
+    if (!Array.isArray(convs) || convs.length === 0 || !identityKeyring) return;
+    await Promise.all(convs.map(async (conv) => {
+        if (!conv.lastIsEncrypted || conv.lastIsDeleted || !conv.lastEncryptedPayload) return;
+        const syntheticMsg = {
+            senderId: conv.lastSenderId || currentUser?.id,
+            isEncrypted: true,
+            isDeleted: false,
+            encryptedPayload: conv.lastEncryptedPayload
+        };
+        await decryptMessageRecord(syntheticMsg, conv);
+        if (syntheticMsg.text && !syntheticMsg.text.startsWith("🔒 ")) {
+            conv.lastMessage = syntheticMsg.text;
+        }
+    }));
 }
 
 function isConversationE2eeReady(conv) {
@@ -787,16 +1541,16 @@ function openE2eeModal() {
     const ready = isConversationE2eeReady(active);
     e2eeModalSummary.textContent = ready
         ? "Messages in this conversation are encrypted end-to-end in your browser using ECDH P-256 + HKDF-SHA-256 + AES-GCM-256. The server stores only ciphertext."
-        : "Waiting for all participants to sign in once so their browsers publish an ECDH P-256 public key. Until then, messages use standard transport.";
+        : "Waiting for all participants to publish an ECDH P-256 public key. Open Settings if your account needs key restoration.";
 
     e2eeFingerprints.innerHTML = "";
 
     const myBox = document.createElement("div");
     myBox.className = "fingerprint-box";
     const myTitle = document.createElement("strong");
-    myTitle.textContent = `${currentUser.username} (You)`;
+    myTitle.textContent = `${currentUser.username} (You · Key v${identityKeyring?.activeVersion || 1})`;
     const myCode = document.createElement("code");
-    myCode.textContent = identityKeys?.fingerprint || "Not generated";
+    myCode.textContent = identityKeys?.fingerprint || "Missing key — open Settings to restore or generate";
     myBox.appendChild(myTitle);
     myBox.appendChild(myCode);
     e2eeFingerprints.appendChild(myBox);
@@ -807,7 +1561,7 @@ function openE2eeModal() {
         const peerTitle = document.createElement("strong");
         peerTitle.textContent = active.partnerName || "Partner";
         const peerCode = document.createElement("code");
-        peerCode.textContent = active.partnerKeyFingerprint || "Not published yet (ask them to sign in)";
+        peerCode.textContent = active.partnerKeyFingerprint || "Not published yet";
         peerBox.appendChild(peerTitle);
         peerBox.appendChild(peerCode);
         e2eeFingerprints.appendChild(peerBox);
@@ -1496,6 +2250,7 @@ async function loadConversations() {
     try {
         const data = await apiRequest("/api/conversations");
         conversations = data.conversations || [];
+        await decryptSidebarPreviews(conversations);
 
         conversations.forEach(conv => {
             (conv.members || []).forEach(member => {
@@ -1927,6 +2682,7 @@ async function pollServerlessUpdates() {
     try {
         const convData = await apiRequest("/api/conversations");
         conversations = convData.conversations || [];
+        await decryptSidebarPreviews(conversations);
         if (activeConversationId && conversations.some(c => c.conversationId === activeConversationId)) {
             const msgData = await apiRequest(`/api/conversations/${activeConversationId}/messages`);
             const conv = conversations.find(c => c.conversationId === activeConversationId);
@@ -2076,9 +2832,9 @@ async function connectSocket() {
 
     socket.on("connect_error", (err) => {
         isConnected = false;
-        if (err.message && err.message.toLowerCase().includes("auth")) {
+        if (err.message && /(auth|invalid|expired|signed out|invalidated|verification)/i.test(err.message)) {
             clearSession();
-            showAuthError("Your session expired. Please sign in again.");
+            showAuthError(err.message.includes("verification") ? err.message : "Your session expired. Please sign in again.");
             return;
         }
         setConnectionBanner("Unable to reach server. Make sure the server is running.");
@@ -2093,7 +2849,13 @@ async function connectSocket() {
 
     socket.on("conversation_updated", async (payload) => {
         if (payload?.conversationId) {
-            groupRoomKeyCache.delete(Number(payload.conversationId));
+            const targetId = Number(payload.conversationId);
+            for (const cacheKey of Array.from(groupRoomKeyCache.keys())) {
+                if (cacheKey.startsWith(`${targetId}:`)) {
+                    groupRoomKeyCache.delete(cacheKey);
+                }
+            }
+            conversationKeyHistoryCache.delete(targetId);
         }
         await loadConversations();
     });
@@ -2141,15 +2903,22 @@ async function connectSocket() {
         const updatedUserId = Number(payload?.userId);
         if (!updatedUserId || !payload?.publicKeyJwk) return;
 
+        conversationKeyHistoryCache.clear();
         conversations.forEach(conv => {
             if (!conv.isGroup && Number(conv.partnerId) === updatedUserId) {
                 conv.partnerPublicKeyJwk = payload.publicKeyJwk;
                 conv.partnerKeyFingerprint = payload.keyFingerprint || null;
+                if (payload.keyVersion) {
+                    conv.partnerKeyVersion = Number(payload.keyVersion);
+                }
             }
             (conv.members || []).forEach(member => {
                 if (Number(member.id) === updatedUserId) {
                     member.publicKeyJwk = payload.publicKeyJwk;
                     member.keyFingerprint = payload.keyFingerprint || null;
+                    if (payload.keyVersion) {
+                        member.keyVersion = Number(payload.keyVersion);
+                    }
                 }
             });
         });
@@ -3067,15 +3836,72 @@ function switchNavTab(tabName) {
 // 11. EVENT LISTENERS
 // =====================================
 
+let pendingAuthPassword = "";
+
+function openSettingsModal() {
+    if (!currentUser || !settingsModal) return;
+    settingsUsernameEl.textContent = currentUser.username || "User";
+    settingsEmailEl.textContent = currentUser.email || "";
+    settingsVerifiedBadge.textContent = currentUser.emailVerified ? "Verified" : "Unverified";
+    settingsKeyVersionEl.textContent = identityKeys
+        ? `E2EE Key: v${identityKeyring?.activeVersion || 1}`
+        : "E2EE Key: Not unlocked on this browser";
+    settingsKeyFingerprintEl.textContent = identityKeys?.fingerprint
+        || currentUser.keyFingerprint
+        || "Not generated yet";
+    recoveryKeyDisplay.classList.add("hidden");
+    recoveryKeyCode.textContent = "";
+    recoveryStatusText.textContent = currentUser.recoveryKeyBundle
+        ? "A recovery backup is saved on your account. You can generate a new recovery key anytime or restore old keys below."
+        : "No recovery key created yet. Generate one now so you can unlock old messages after a password reset or on new devices.";
+    changePasswordForm.reset();
+    restoreRecoveryForm.reset();
+    settingsModal.classList.remove("hidden");
+}
+
+function closeSettingsModal() {
+    if (!settingsModal) return;
+    settingsModal.classList.add("hidden");
+}
+
+function formatRecoveryCode(bytes) {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let raw = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+        raw += alphabet[bytes[i] % alphabet.length];
+    }
+    return raw.match(/.{1,4}/g).join("-");
+}
+
 authTabs.forEach(tab => {
     tab.addEventListener("click", () => {
+        pendingAuthPassword = "";
         switchAuthTab(tab.dataset.mode);
     });
+});
+
+forgotPasswordLink.addEventListener("click", () => {
+    pendingAuthEmail = loginIdentifierInput.value.includes("@") ? loginIdentifierInput.value.trim().toLowerCase() : "";
+    switchAuthTab("forgot");
+});
+
+backToLoginFromVerifyBtn.addEventListener("click", () => {
+    pendingAuthPassword = "";
+    switchAuthTab("login");
+});
+
+backToLoginFromForgotBtn.addEventListener("click", () => {
+    switchAuthTab("login");
+});
+
+backToLoginFromResetBtn.addEventListener("click", () => {
+    switchAuthTab("login");
 });
 
 loginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     showAuthError("");
+    showAuthInfo("");
 
     const identifier = loginIdentifierInput.value.trim();
     const password = loginPasswordInput.value;
@@ -3087,8 +3913,15 @@ loginForm.addEventListener("submit", async (event) => {
             body: JSON.stringify({ identifier, password })
         });
         loginForm.reset();
-        await completeSignIn(data.token, data.user);
+        await completeSignIn(data.token, data.user, password);
     } catch (err) {
+        if (err.status === 403 && err.requiresVerification) {
+            pendingAuthEmail = err.email || (identifier.includes("@") ? identifier.toLowerCase() : "");
+            pendingAuthPassword = password;
+            switchAuthTab("verify", { keepInfo: true });
+            showAuthInfo(err.message);
+            return;
+        }
         showAuthError(err.message);
     } finally {
         loginSubmitBtn.disabled = false;
@@ -3098,26 +3931,308 @@ loginForm.addEventListener("submit", async (event) => {
 registerForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     showAuthError("");
+    showAuthInfo("");
 
     const username = registerUsernameInput.value.trim();
-    const email = registerEmailInput.value.trim();
+    const email = registerEmailInput.value.trim().toLowerCase();
     const password = registerPasswordInput.value;
 
     registerSubmitBtn.disabled = true;
     try {
+        let initialKeyPayload = {};
+        if (window.crypto?.subtle) {
+            const pair = await generateExportableIdentityPair();
+            const tempKeyring = {
+                activeVersion: 1,
+                keys: {
+                    "1": {
+                        publicJwk: pair.publicJwk,
+                        privateJwk: pair.privateJwk,
+                        fingerprint: pair.fingerprint
+                    }
+                }
+            };
+            const encryptedKeyBundle = await wrapKeyringWithSecret(tempKeyring, password);
+            initialKeyPayload = {
+                publicKeyJwk: pair.publicJwk,
+                encryptedKeyBundle
+            };
+        }
+
         const data = await apiRequest("/api/auth/register", {
             method: "POST",
-            body: JSON.stringify({ username, email, password })
+            body: JSON.stringify({
+                username,
+                email,
+                password,
+                ...initialKeyPayload
+            })
         });
         registerForm.reset();
-        await completeSignIn(data.token, data.user);
-        showToast(`Welcome to Vynk, ${data.user.username}!`);
+        pendingAuthEmail = data.email || email;
+        pendingAuthPassword = password;
+        switchAuthTab("verify", { keepInfo: true });
+        showAuthInfo(data.message || "Enter the 6-digit verification code sent to your email.");
+        startResendCooldown(60);
     } catch (err) {
         showAuthError(err.message);
     } finally {
         registerSubmitBtn.disabled = false;
     }
 });
+
+verifyEmailForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showAuthError("");
+    showAuthInfo("");
+
+    const code = verifyCodeInput.value.trim();
+    if (!pendingAuthEmail) {
+        showAuthError("Session email missing. Go back to Sign In or Register.");
+        return;
+    }
+
+    verifySubmitBtn.disabled = true;
+    try {
+        const data = await apiRequest("/api/auth/verify-email", {
+            method: "POST",
+            body: JSON.stringify({
+                email: pendingAuthEmail,
+                code
+            })
+        });
+        const unlockSecret = pendingAuthPassword;
+        pendingAuthPassword = "";
+        pendingAuthEmail = "";
+        verifyEmailForm.reset();
+        await completeSignIn(data.token, data.user, unlockSecret);
+        showToast(`Email verified! Welcome to Vynk, ${data.user.username}!`);
+    } catch (err) {
+        showAuthError(err.message);
+    } finally {
+        verifySubmitBtn.disabled = false;
+    }
+});
+
+resendCodeBtn.addEventListener("click", async () => {
+    if (!pendingAuthEmail || resendCooldownSeconds > 0) return;
+    showAuthError("");
+    resendCodeBtn.disabled = true;
+    try {
+        const data = await apiRequest("/api/auth/resend-verification", {
+            method: "POST",
+            body: JSON.stringify({ email: pendingAuthEmail })
+        });
+        showAuthInfo(data.message || "A new verification code has been sent.");
+        startResendCooldown(60);
+    } catch (err) {
+        showAuthError(err.message);
+        resendCodeBtn.disabled = false;
+    }
+});
+
+forgotPasswordForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showAuthError("");
+    showAuthInfo("");
+
+    const email = forgotEmailInput.value.trim().toLowerCase();
+    forgotSubmitBtn.disabled = true;
+    try {
+        const data = await apiRequest("/api/auth/forgot-password", {
+            method: "POST",
+            body: JSON.stringify({ email })
+        });
+        pendingAuthEmail = email;
+        forgotPasswordForm.reset();
+        switchAuthTab("reset", { keepInfo: true });
+        showAuthInfo(data.message || "Check your email for the 6-digit password reset code.");
+    } catch (err) {
+        showAuthError(err.message);
+    } finally {
+        forgotSubmitBtn.disabled = false;
+    }
+});
+
+resetPasswordForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showAuthError("");
+    showAuthInfo("");
+
+    const email = pendingAuthEmail;
+    const code = resetCodeInput.value.trim();
+    const newPassword = resetNewPasswordInput.value;
+
+    resetSubmitBtn.disabled = true;
+    try {
+        const data = await apiRequest("/api/auth/reset-password", {
+            method: "POST",
+            body: JSON.stringify({ email, code, newPassword })
+        });
+        resetPasswordForm.reset();
+        switchAuthTab("login", { keepInfo: true });
+        if (email) {
+            loginIdentifierInput.value = email;
+        }
+        pendingAuthEmail = "";
+        showAuthInfo(data.message || "Password reset complete. Sign in with your new password.");
+    } catch (err) {
+        showAuthError(err.message);
+    } finally {
+        resetSubmitBtn.disabled = false;
+    }
+});
+
+if (settingsButton) {
+    settingsButton.addEventListener("click", openSettingsModal);
+}
+if (mobileSettingsButton) {
+    mobileSettingsButton.addEventListener("click", openSettingsModal);
+}
+if (closeSettingsModalBtn) {
+    closeSettingsModalBtn.addEventListener("click", closeSettingsModal);
+}
+if (settingsModal) {
+    settingsModal.addEventListener("click", (event) => {
+        if (event.target === settingsModal) {
+            closeSettingsModal();
+        }
+    });
+}
+
+if (changePasswordForm) {
+    changePasswordForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const currentPassword = currentPasswordInput.value;
+        const newPassword = newPasswordInput.value;
+
+        changePasswordSubmitBtn.disabled = true;
+        try {
+            let encryptedKeyBundle;
+            if (identityKeyring) {
+                encryptedKeyBundle = await wrapKeyringWithSecret(identityKeyring, newPassword);
+            }
+            const data = await apiRequest("/api/auth/change-password", {
+                method: "POST",
+                body: JSON.stringify({
+                    currentPassword,
+                    newPassword,
+                    ...(encryptedKeyBundle ? { encryptedKeyBundle } : {})
+                })
+            });
+            authToken = data.token;
+            currentUser = data.user || currentUser;
+            sessionStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+            changePasswordForm.reset();
+            showToast("Password updated and encryption backup re-sealed.");
+        } catch (err) {
+            showToast(err.message);
+        } finally {
+            changePasswordSubmitBtn.disabled = false;
+        }
+    });
+}
+
+if (generateRecoveryBtn) {
+    generateRecoveryBtn.addEventListener("click", async () => {
+        if (!identityKeyring) {
+            showToast("No unlocked identity key to back up yet.");
+            return;
+        }
+        generateRecoveryBtn.disabled = true;
+        try {
+            const rawBytes = crypto.getRandomValues(new Uint8Array(24));
+            const formattedCode = formatRecoveryCode(rawBytes);
+            const normalizedCode = formattedCode.replace(/-/g, "");
+            const recoveryKeyBundle = await wrapKeyringWithSecret(identityKeyring, normalizedCode);
+            await apiRequest("/api/keys/recovery", {
+                method: "PUT",
+                body: JSON.stringify({ recoveryKeyBundle })
+            });
+            currentUser.recoveryKeyBundle = recoveryKeyBundle;
+            recoveryKeyCode.textContent = formattedCode;
+            recoveryKeyDisplay.classList.remove("hidden");
+            recoveryStatusText.textContent = "Save this recovery key in a safe place. It will not be shown again once you close Settings.";
+            showToast("Recovery key generated and saved.");
+        } catch (err) {
+            showToast(err.message || "Failed to generate recovery key.");
+        } finally {
+            generateRecoveryBtn.disabled = false;
+        }
+    });
+}
+
+if (copyRecoveryBtn) {
+    copyRecoveryBtn.addEventListener("click", async () => {
+        const text = recoveryKeyCode.textContent.trim();
+        if (!text) return;
+        await navigator.clipboard?.writeText(text).catch(() => {});
+        showToast("Recovery key copied to clipboard.");
+    });
+}
+
+if (restoreRecoveryForm) {
+    restoreRecoveryForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const code = recoveryCodeInput.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+        if (!code) {
+            showToast("Paste your recovery key first.");
+            return;
+        }
+        if (!currentUser?.recoveryKeyBundle) {
+            showToast("No recovery backup exists for this account.");
+            return;
+        }
+
+        restoreRecoveryBtn.disabled = true;
+        try {
+            const restoredRaw = await unwrapKeyringWithSecret(currentUser.recoveryKeyBundle, code);
+            if (!restoredRaw?.keys) {
+                throw new Error("Invalid recovery key.");
+            }
+            const existingRaw = identityKeyring ? serializeKeyringData(identityKeyring) : { activeVersion: 1, keys: {} };
+            const merged = {
+                activeVersion: Number(currentUser.keyVersion) || Number(restoredRaw.activeVersion) || 1,
+                keys: {
+                    ...restoredRaw.keys,
+                    ...existingRaw.keys
+                }
+            };
+            identityKeyring = await buildImportedKeyring(merged);
+            identityKeys = identityKeyring?.keys?.[String(identityKeyring.activeVersion)] || null;
+            if (identityKeyring) {
+                persistKeyringToStorage(currentUser.id, identityKeyring);
+                derivedKeyCache.clear();
+                groupRoomKeyCache.clear();
+                conversationKeyHistoryCache.clear();
+            }
+            restoreRecoveryForm.reset();
+            openSettingsModal();
+            showToast("E2EE identity keys restored! Refreshing chats...");
+            await loadConversations();
+            showToast("E2EE identity keys restored!");
+        } catch {
+            showToast("Recovery key did not match this account.");
+        } finally {
+            restoreRecoveryBtn.disabled = false;
+        }
+    });
+}
+
+if (logoutAllBtn) {
+    logoutAllBtn.addEventListener("click", async () => {
+        logoutAllBtn.disabled = true;
+        try {
+            await apiRequest("/api/auth/logout-all", { method: "POST" });
+            clearSession();
+            showAuthInfo("Signed out of all devices.");
+        } catch (err) {
+            showToast(err.message);
+        } finally {
+            logoutAllBtn.disabled = false;
+        }
+    });
+}
 
 logoutButton.addEventListener("click", clearSession);
 mobileLogoutButton.addEventListener("click", clearSession);
@@ -3318,6 +4433,9 @@ newGroupForm.addEventListener("submit", async (event) => {
 
         switchNavTab("chats");
         await selectConversation(groupConv.conversationId, true);
+        if (identityKeys) {
+            await syncGroupKeyToMembers(groupConv);
+        }
         showToast(`Group "${groupConv.title}" created!`);
     } catch (err) {
         showToast(err.message);
@@ -3462,6 +4580,9 @@ addMemberForm.addEventListener("submit", async (event) => {
         active.members = data.members || active.members;
         renderGroupMembersList(active.members);
         updateChatHeader();
+        if (identityKeys) {
+            await syncGroupKeyToMembers(active);
+        }
         showToast("Member added to group.");
     } catch (err) {
         showToast(err.message);
@@ -3665,6 +4786,7 @@ document.addEventListener("keydown", (event) => {
     if (!viewStatusModal.classList.contains("hidden")) closeStatusViewer();
     if (!e2eeModal.classList.contains("hidden")) e2eeModal.classList.add("hidden");
     if (!deleteMessageModal.classList.contains("hidden")) closeDeleteMessageModal();
+    if (settingsModal && !settingsModal.classList.contains("hidden")) closeSettingsModal();
     if (!imageLightbox.classList.contains("hidden")) {
         imageLightbox.classList.add("hidden");
         lightboxImage.src = "";
@@ -3681,14 +4803,17 @@ document.addEventListener("keydown", (event) => {
 // =====================================
 
 async function bootstrap() {
-    await probeRuntimeCapabilities();
     if (!authToken) {
         showAuthScreen();
+        probeRuntimeCapabilities();
         return;
     }
 
     try {
-        const data = await apiRequest("/api/auth/me");
+        const [, data] = await Promise.all([
+            probeRuntimeCapabilities(),
+            apiRequest("/api/auth/me")
+        ]);
         await completeSignIn(authToken, data.user);
     } catch (err) {
         clearSession();

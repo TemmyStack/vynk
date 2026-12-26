@@ -33,6 +33,7 @@
             </div>
 
             <div class="auth-error hidden" id="auth-error" role="alert"></div>
+            <div class="auth-info hidden" id="auth-info" role="status"></div>
 
             <!-- Login Form -->
             <form class="auth-form" id="login-form">
@@ -45,6 +46,9 @@
                     <input type="password" id="login-password" placeholder="Enter your password" required autocomplete="current-password">
                 </div>
                 <button type="submit" class="auth-submit-btn" id="login-submit-btn">Sign In</button>
+                <div class="auth-action-row">
+                    <button type="button" class="auth-link-btn" id="forgot-password-link">Forgot password?</button>
+                </div>
             </form>
 
             <!-- Register Form -->
@@ -59,9 +63,53 @@
                 </div>
                 <div class="form-field">
                     <label for="register-password">Password</label>
-                    <input type="password" id="register-password" placeholder="At least 6 characters" minlength="6" required autocomplete="new-password">
+                    <input type="password" id="register-password" placeholder="At least 8 characters" minlength="8" maxlength="128" required autocomplete="new-password">
                 </div>
                 <button type="submit" class="auth-submit-btn" id="register-submit-btn">Create Account</button>
+            </form>
+
+            <!-- Verify Email Form -->
+            <form class="auth-form hidden" id="verify-email-form">
+                <p class="auth-subtitle-box">Enter the 6-digit verification code sent to <strong id="verify-email-target"></strong>. Codes expire in 10 minutes.</p>
+                <div class="form-field">
+                    <label for="verify-code-input">6-Digit Verification Code</label>
+                    <input type="text" id="verify-code-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456" required autocomplete="one-time-code">
+                </div>
+                <button type="submit" class="auth-submit-btn" id="verify-submit-btn">Verify &amp; Continue</button>
+                <div class="auth-action-row">
+                    <button type="button" class="auth-link-btn" id="resend-code-btn">Resend code</button>
+                    <button type="button" class="auth-link-btn" id="back-to-login-from-verify-btn">Back to Sign In</button>
+                </div>
+            </form>
+
+            <!-- Forgot Password Form -->
+            <form class="auth-form hidden" id="forgot-password-form">
+                <p class="auth-subtitle-box">Enter your registered email address and we will send you a 6-digit password reset code.</p>
+                <div class="form-field">
+                    <label for="forgot-email-input">Email</label>
+                    <input type="email" id="forgot-email-input" placeholder="you@example.com" required autocomplete="email">
+                </div>
+                <button type="submit" class="auth-submit-btn" id="forgot-submit-btn">Send Reset Code</button>
+                <div class="auth-action-row">
+                    <button type="button" class="auth-link-btn" id="back-to-login-from-forgot-btn">Back to Sign In</button>
+                </div>
+            </form>
+
+            <!-- Reset Password Form -->
+            <form class="auth-form hidden" id="reset-password-form">
+                <p class="auth-subtitle-box">Enter the 6-digit code sent to <strong id="reset-email-target"></strong> and choose a new password.</p>
+                <div class="form-field">
+                    <label for="reset-code-input">6-Digit Reset Code</label>
+                    <input type="text" id="reset-code-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456" required autocomplete="one-time-code">
+                </div>
+                <div class="form-field">
+                    <label for="reset-new-password-input">New Password</label>
+                    <input type="password" id="reset-new-password-input" placeholder="At least 8 characters" minlength="8" maxlength="128" required autocomplete="new-password">
+                </div>
+                <button type="submit" class="auth-submit-btn" id="reset-submit-btn">Reset Password</button>
+                <div class="auth-action-row">
+                    <button type="button" class="auth-link-btn" id="back-to-login-from-reset-btn">Back to Sign In</button>
+                </div>
             </form>
         </div>
     </section>
@@ -107,7 +155,10 @@
                         <p id="profile-status">Online</p>
                     </div>
                 </div>
-                <button type="button" class="logout-btn" id="logout-btn" title="Sign out">Sign out</button>
+                <div class="profile-actions">
+                    <button type="button" class="settings-icon-btn" id="settings-btn" title="Account &amp; Security Settings">⚙️</button>
+                    <button type="button" class="logout-btn" id="logout-btn" title="Sign out">Sign out</button>
+                </div>
             </div>
 
         </aside>
@@ -123,6 +174,7 @@
                 </div>
                 <div class="chat-header-actions">
                     <button type="button" class="notif-btn" id="notifications-btn" title="Toggle notifications">🔔</button>
+                    <button type="button" class="notif-btn mobile-settings-btn" id="mobile-settings-btn" title="Account &amp; Security Settings">⚙️</button>
                     <button type="button" class="mobile-logout-btn" id="mobile-logout-btn" title="Sign out">⎋</button>
                     <button type="button" class="new-chat-btn" title="New private or group chat">+</button>
                 </div>
@@ -483,6 +535,66 @@
                 <button type="button" class="delete-choice-btn danger hidden" id="delete-for-everyone-btn">Delete for everyone</button>
                 <button type="button" class="delete-choice-btn secondary" id="delete-for-me-btn">Delete for me</button>
                 <button type="button" class="delete-choice-btn cancel" id="cancel-delete-btn">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Account & Security Settings Modal -->
+    <div class="modal-overlay hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+        <div class="modal-card settings-modal-card">
+            <div class="modal-header">
+                <h3 id="settings-modal-title">Account &amp; Security</h3>
+                <button type="button" class="modal-close-btn" id="close-settings-modal" aria-label="Close">×</button>
+            </div>
+
+            <div class="settings-section">
+                <div class="settings-account-row">
+                    <div>
+                        <strong id="settings-username">User</strong>
+                        <p class="settings-meta" id="settings-email">user@example.com</p>
+                    </div>
+                    <span class="verified-badge" id="settings-verified-badge">Verified</span>
+                </div>
+                <div class="settings-key-meta">
+                    <span id="settings-key-version">E2EE Key: v1</span>
+                    <code id="settings-key-fingerprint">--</code>
+                </div>
+            </div>
+
+            <div class="settings-section">
+                <h4>Change Password</h4>
+                <p class="modal-subtitle">Your encrypted message keys are automatically re-protected with your new password so old messages stay readable.</p>
+                <form class="auth-form" id="change-password-form">
+                    <div class="form-field">
+                        <label for="current-password-input">Current Password</label>
+                        <input type="password" id="current-password-input" required autocomplete="current-password">
+                    </div>
+                    <div class="form-field">
+                        <label for="new-password-input">New Password (at least 8 characters)</label>
+                        <input type="password" id="new-password-input" minlength="8" maxlength="128" required autocomplete="new-password">
+                    </div>
+                    <button type="submit" class="auth-submit-btn" id="change-password-submit-btn">Update Password</button>
+                </form>
+            </div>
+
+            <div class="settings-section">
+                <h4>E2EE Key Recovery Backup</h4>
+                <p class="modal-subtitle" id="recovery-status-text">Save a recovery key offline to unlock older encrypted messages if you ever reset your password.</p>
+                <div class="recovery-actions">
+                    <button type="button" class="secondary-action-btn" id="generate-recovery-btn">Generate Recovery Key</button>
+                </div>
+                <div class="recovery-display hidden" id="recovery-key-display">
+                    <code id="recovery-key-code"></code>
+                    <button type="button" class="copy-recovery-btn" id="copy-recovery-btn">Copy</button>
+                </div>
+                <form class="profile-form recovery-restore-form" id="restore-recovery-form">
+                    <input type="text" id="recovery-code-input" placeholder="Paste recovery key to restore old keys..." autocomplete="off">
+                    <button type="submit" id="restore-recovery-btn">Restore</button>
+                </form>
+            </div>
+
+            <div class="settings-section">
+                <button type="button" class="leave-group-btn" id="logout-all-btn">Sign out of all devices</button>
             </div>
         </div>
     </div>
