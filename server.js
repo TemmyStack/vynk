@@ -14,6 +14,7 @@ const multer = require("multer");
 const { Server } = require("socket.io");
 const db = require("./db");
 const { generateAiAssist } = require("./ai");
+const mailer = require("./mailer");
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
@@ -356,6 +357,7 @@ function createRateLimiter({ windowMs, maxRequests }) {
 }
 
 const authAndAiLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 120 });
+const authVerifyLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 15 });
 const uploadLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 45 });
 
 // Middleware
@@ -503,10 +505,71 @@ function emitToParticipants(participantIds, eventName, payload) {
 
 function signToken(user) {
     return jwt.sign(
-        { userId: user.id, username: user.username },
+        {
+            jti: crypto.randomUUID(),
+            userId: user.id,
+            username: user.username,
+            tokenVersion: Number(user.tokenVersion) || 1
+        },
         JWT_SECRET,
         { expiresIn: JWT_EXPIRES_IN }
     );
+}
+
+function formatAuthUserPayload(user) {
+    return {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        emailVerified: Boolean(user.emailVerified),
+        publicKeyJwk: user.publicKeyJwk || null,
+        keyFingerprint: user.keyFingerprint || null,
+        keyVersion: Number(user.keyVersion) || 1,
+        encryptedKeyBundle: user.encryptedKeyBundle || null,
+        recoveryKeyBundle: user.recoveryKeyBundle || null
+    };
+}
+
+function hashVerificationCode(email, purpose, code) {
+    return crypto
+        .createHmac("sha256", JWT_SECRET)
+        .update(`${purpose}:${String(email || "").trim().toLowerCase()}:${String(code || "").trim()}`)
+        .digest("hex");
+}
+
+function timingSafeHexEquals(hexA, hexB) {
+    if (typeof hexA !== "string" || typeof hexB !== "string") return false;
+    const bufA = Buffer.from(hexA, "hex");
+    const bufB = Buffer.from(hexB, "hex");
+    if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function generateSixDigitCode() {
+    return String(crypto.randomInt(100000, 1000000));
+}
+
+function validateKeyBundle(rawBundle) {
+    if (!rawBundle) return null;
+    const str = typeof rawBundle === "string" ? rawBundle : JSON.stringify(rawBundle);
+    if (!str || str.length > 24000) return null;
+    try {
+        const parsed = JSON.parse(str);
+        if (!parsed || typeof parsed !== "object") return null;
+        if (typeof parsed.salt !== "string" || typeof parsed.iv !== "string" || typeof parsed.ciphertext !== "string") {
+            return null;
+        }
+        return JSON.stringify({
+            v: Number(parsed.v) || 1,
+            alg: typeof parsed.alg === "string" ? parsed.alg.slice(0, 48) : "PBKDF2-SHA256-AES-GCM-256",
+            iter: Number(parsed.iter) || 250000,
+            salt: parsed.salt,
+            iv: parsed.iv,
+            ciphertext: parsed.ciphertext
+        });
+    } catch {
+        return null;
+    }
 }
 
 function formatMessageTime(dateValue) {
@@ -540,13 +603,29 @@ function computeKeyFingerprint(jwk) {
 function validateEncryptedPayload(payload) {
     if (!payload || typeof payload !== "object") return null;
     if (typeof payload.iv !== "string" || typeof payload.ciphertext !== "string") return null;
-    if (!payload.iv || !payload.ciphertext || payload.ciphertext.length > 16000) return null;
-    return JSON.stringify({
-        v: 1,
+    if (!payload.iv || !payload.ciphertext || payload.ciphertext.length > 32768) return null;
+    const normalized = {
+        v: Number(payload.v) === 2 ? 2 : 1,
         alg: typeof payload.alg === "string" ? payload.alg.slice(0, 40) : "ECDH-P256-AES-GCM-256",
         iv: payload.iv,
         ciphertext: payload.ciphertext
-    });
+    };
+    if (Number.isInteger(Number(payload.senderKeyVersion)) && Number(payload.senderKeyVersion) > 0) {
+        normalized.senderKeyVersion = Number(payload.senderKeyVersion);
+    }
+    if (Number.isInteger(Number(payload.recipientKeyVersion)) && Number(payload.recipientKeyVersion) > 0) {
+        normalized.recipientKeyVersion = Number(payload.recipientKeyVersion);
+    }
+    if (Number.isInteger(Number(payload.groupKeyVersion)) && Number(payload.groupKeyVersion) > 0) {
+        normalized.groupKeyVersion = Number(payload.groupKeyVersion);
+    }
+    if (typeof payload.senderKeyFingerprint === "string" && payload.senderKeyFingerprint.length <= 64) {
+        normalized.senderKeyFingerprint = payload.senderKeyFingerprint;
+    }
+    if (typeof payload.recipientKeyFingerprint === "string" && payload.recipientKeyFingerprint.length <= 64) {
+        normalized.recipientKeyFingerprint = payload.recipientKeyFingerprint;
+    }
+    return JSON.stringify(normalized);
 }
 
 function formatMessagePayload(row, senderUsername) {
@@ -579,6 +658,7 @@ function formatConversationRow(row, currentUserId) {
             role: m.role,
             publicKeyJwk: m.publicKeyJwk || null,
             keyFingerprint: m.keyFingerprint || null,
+            keyVersion: Number(m.keyVersion) || 1,
             online: isUserOnline(m.id)
         }))
         : [];
@@ -595,6 +675,7 @@ function formatConversationRow(row, currentUserId) {
         partnerName: isGroup ? null : row.partnerName,
         partnerPublicKeyJwk: isGroup ? null : (row.partnerPublicKeyJwk || null),
         partnerKeyFingerprint: isGroup ? null : (row.partnerKeyFingerprint || null),
+        partnerKeyVersion: isGroup ? null : (Number(row.partnerKeyVersion) || 1),
         myRole: row.myRole || "member",
         isArchived: Boolean(row.isArchived),
         otherMaxReadId: Number(row.otherMaxReadId) || 0,
@@ -604,6 +685,7 @@ function formatConversationRow(row, currentUserId) {
             ? "This message was deleted"
             : (row.lastIsEncrypted ? "🔒 Encrypted message" : (row.lastMessage || "")),
         lastIsEncrypted: Boolean(!row.lastIsDeleted && row.lastIsEncrypted),
+        lastEncryptedPayload: row.lastIsDeleted || !row.lastIsEncrypted ? null : (row.lastEncryptedPayload || null),
         lastMessageType: row.lastIsDeleted ? "text" : (row.lastMessageType || "text"),
         lastFileName: row.lastIsDeleted ? null : (row.lastFileName || null),
         lastIsDeleted: Boolean(row.lastIsDeleted),
@@ -667,11 +749,30 @@ async function verifyRequestToken(req, allowCookie = false) {
     }
 
     const payload = jwt.verify(token, JWT_SECRET);
+    if (payload.jti && await db.isTokenJtiRevoked(payload.jti)) {
+        return { errorStatus: 401, errorMessage: "Session has been signed out. Please sign in again." };
+    }
     const user = await db.findUserById(payload.userId);
     if (!user) {
         return { errorStatus: 401, errorMessage: "User account not found." };
     }
-    return { user, token };
+    if (Number(payload.tokenVersion || 1) !== Number(user.tokenVersion || 1)) {
+        return { errorStatus: 401, errorMessage: "Session invalidated. Please sign in again." };
+    }
+    if (!user.emailVerified) {
+        return { errorStatus: 403, errorMessage: "Please verify your email address before continuing." };
+    }
+    return { user, token, jwtPayload: payload };
+}
+
+function isJwtAuthError(err) {
+    return Boolean(
+        err && (
+            err.name === "JsonWebTokenError" ||
+            err.name === "TokenExpiredError" ||
+            err.name === "NotBeforeError"
+        )
+    );
 }
 
 async function requireAuth(req, res, next) {
@@ -682,9 +783,14 @@ async function requireAuth(req, res, next) {
         }
         req.user = result.user;
         req.authToken = result.token;
+        req.jwtPayload = result.jwtPayload;
         next();
     } catch (err) {
-        return res.status(401).json({ error: "Invalid or expired session token." });
+        if (isJwtAuthError(err)) {
+            return res.status(401).json({ error: "Invalid or expired session token." });
+        }
+        console.error("Auth check transient error:", err.message);
+        return res.status(503).json({ error: "Temporary connection issue verifying session. Please retry." });
     }
 }
 
@@ -697,7 +803,11 @@ async function requireAuthOrMediaCookie(req, res, next) {
         req.user = result.user;
         next();
     } catch (err) {
-        return res.status(401).json({ error: "Invalid or expired session token." });
+        if (isJwtAuthError(err)) {
+            return res.status(401).json({ error: "Invalid or expired session token." });
+        }
+        console.error("Media auth transient error:", err.message);
+        return res.status(503).json({ error: "Temporary connection issue verifying session. Please retry." });
     }
 }
 
@@ -743,6 +853,8 @@ app.get("/api/health", async (req, res) => {
             database: "connected",
             serverless: IS_SERVERLESS,
             realtimeMode: IS_SERVERLESS ? "http-polling" : "websocket",
+            emailConfigured: mailer.isEmailConfigured(),
+            emailProvider: mailer.getEmailProviderName(),
             maxUploadBytes: MAX_UPLOAD_BYTES,
             uptimeSeconds: Math.floor(process.uptime()),
             onlineUsersCount: onlineUsers.size
@@ -777,36 +889,182 @@ app.post("/api/auth/register", async (req, res) => {
             return res.status(400).json({ error: "Please enter a valid email address." });
         }
 
-        if (password.length < 6 || password.length > 128) {
-            return res.status(400).json({ error: "Password must be between 6 and 128 characters." });
+        if (password.length < 8 || password.length > 128) {
+            return res.status(400).json({ error: "Password must be between 8 and 128 characters." });
         }
+
+        if (!mailer.isEmailConfigured()) {
+            return res.status(503).json({
+                error: "Email verification service is not configured on the server yet. Set RESEND_API_KEY (recommended) or SMTP_* variables."
+            });
+        }
+
+        const [existingEmail, existingUsername] = await Promise.all([
+            db.findUserByEmail(rawEmail),
+            db.findUserByUsername(rawUsername)
+        ]);
+        if (existingEmail || existingUsername) {
+            return res.status(409).json({
+                error: existingUsername && !existingEmail
+                    ? "That username is already taken. Please choose another."
+                    : "An account with that email or username already exists."
+            });
+        }
+
+        let publicKeyJwk = null;
+        let keyFingerprint = null;
+        if (isValidEcP256Jwk(req.body?.publicKeyJwk)) {
+            const cleanJwk = { kty: "EC", crv: "P-256", x: req.body.publicKeyJwk.x, y: req.body.publicKeyJwk.y };
+            publicKeyJwk = JSON.stringify(cleanJwk);
+            keyFingerprint = computeKeyFingerprint(cleanJwk);
+        }
+        const encryptedKeyBundle = validateKeyBundle(req.body?.encryptedKeyBundle);
 
         const passwordHash = await bcrypt.hash(password, 10);
         const user = await db.createUser({
             username: rawUsername,
             email: rawEmail,
-            passwordHash
+            passwordHash,
+            publicKeyJwk,
+            keyFingerprint,
+            encryptedKeyBundle,
+            emailVerified: false
         });
 
-        const token = signToken(user);
-        setMediaSessionCookie(req, res, token);
+        const code = generateSixDigitCode();
+        const codeHash = hashVerificationCode(user.email, "email_verify", code);
+        await db.createVerificationCode({
+            userId: user.id,
+            email: user.email,
+            purpose: "email_verify",
+            codeHash,
+            ttlMinutes: 10,
+            maxAttempts: 5
+        });
+
+        try {
+            await mailer.sendVerificationCodeEmail({
+                to: user.email,
+                username: user.username,
+                code,
+                purpose: "email_verify",
+                expiresMinutes: 10
+            });
+        } catch (mailErr) {
+            console.error("Verification email send failed:", mailErr.message);
+            return res.status(502).json({
+                error: "Account created but verification email could not be delivered right now. Please try resending in a moment.",
+                requiresVerification: true,
+                email: user.email
+            });
+        }
 
         res.status(201).json({
-            token,
-            user: {
-                id: user.id,
-                username: user.username,
-                email: user.email
-            }
+            requiresVerification: true,
+            email: user.email,
+            message: "We sent a 6-digit verification code to your email. Enter it below within 10 minutes."
         });
     } catch (err) {
         if (err.code === "23505") {
             return res.status(409).json({
-                error: "An account with that username or email already exists."
+                error: "An account with that email or username already exists."
             });
         }
         console.error("Register error:", err);
         res.status(500).json({ error: "Failed to register user." });
+    }
+});
+
+app.post("/api/auth/verify-email", authVerifyLimiter, async (req, res) => {
+    try {
+        const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+        const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+
+        if (!isValidEmail(email) || !/^\d{6}$/.test(code)) {
+            return res.status(400).json({ error: "Enter a valid email address and 6-digit code." });
+        }
+
+        const user = await db.findUserByEmail(email);
+        if (!user || user.emailVerified) {
+            return res.status(400).json({ error: "Invalid or expired verification code." });
+        }
+
+        const record = await db.getLatestVerificationCode(email, "email_verify");
+        if (!record || record.consumedAt || new Date(record.expiresAt) <= new Date()) {
+            return res.status(400).json({ error: "Verification code expired or invalid. Please request a new code." });
+        }
+        if (Number(record.attempts) >= Number(record.maxAttempts)) {
+            return res.status(429).json({ error: "Too many incorrect attempts. Request a new verification code." });
+        }
+
+        const candidateHash = hashVerificationCode(email, "email_verify", code);
+        if (!timingSafeHexEquals(candidateHash, record.codeHash)) {
+            const updatedAttempt = await db.incrementVerificationAttempt(record.id);
+            const remaining = Math.max(0, Number(record.maxAttempts) - Number(updatedAttempt?.attempts || record.attempts + 1));
+            return res.status(remaining === 0 ? 429 : 400).json({
+                error: remaining === 0
+                    ? "Too many incorrect attempts. Request a new verification code."
+                    : `Invalid verification code (${remaining} attempt${remaining === 1 ? "" : "s"} left).`
+            });
+        }
+
+        await db.consumeVerificationCode(record.id);
+        const verifiedUser = await db.markUserEmailVerified(user.id);
+        const token = signToken(verifiedUser);
+        setMediaSessionCookie(req, res, token);
+
+        res.json({
+            token,
+            user: formatAuthUserPayload(verifiedUser)
+        });
+    } catch (err) {
+        console.error("Verify email error:", err);
+        res.status(500).json({ error: "Failed to verify email." });
+    }
+});
+
+app.post("/api/auth/resend-verification", authVerifyLimiter, async (req, res) => {
+    try {
+        const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+        if (!isValidEmail(email)) {
+            return res.status(400).json({ error: "Please enter a valid email address." });
+        }
+        if (!mailer.isEmailConfigured()) {
+            return res.status(503).json({ error: "Email delivery service is not configured on the server." });
+        }
+
+        const user = await db.findUserByEmail(email);
+        if (user && !user.emailVerified) {
+            const latest = await db.getLatestVerificationCode(email, "email_verify");
+            if (latest && (Date.now() - new Date(latest.createdAt).getTime()) < 60 * 1000) {
+                return res.status(429).json({ error: "Please wait 60 seconds before requesting another verification code." });
+            }
+
+            const code = generateSixDigitCode();
+            await db.createVerificationCode({
+                userId: user.id,
+                email: user.email,
+                purpose: "email_verify",
+                codeHash: hashVerificationCode(user.email, "email_verify", code),
+                ttlMinutes: 10,
+                maxAttempts: 5
+            });
+            await mailer.sendVerificationCodeEmail({
+                to: user.email,
+                username: user.username,
+                code,
+                purpose: "email_verify",
+                expiresMinutes: 10
+            });
+        }
+
+        res.json({
+            ok: true,
+            message: "If an unverified account exists for that email, a fresh 6-digit code has been sent."
+        });
+    } catch (err) {
+        console.error("Resend verification error:", err);
+        res.status(500).json({ error: "Failed to resend verification code." });
     }
 });
 
@@ -824,21 +1082,33 @@ app.post("/api/auth/login", async (req, res) => {
             return res.status(401).json({ error: "Invalid credentials." });
         }
 
+        if (user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
+            return res.status(429).json({
+                error: "Account temporarily locked after repeated failed sign-in attempts. Try again later or reset your password."
+            });
+        }
+
         const passwordMatches = await bcrypt.compare(password, user.password_hash);
         if (!passwordMatches) {
+            await db.recordFailedLogin(user.id, 5, 15);
             return res.status(401).json({ error: "Invalid credentials." });
         }
 
+        if (!user.emailVerified) {
+            return res.status(403).json({
+                error: "Please verify your email address before signing in.",
+                requiresVerification: true,
+                email: user.email
+            });
+        }
+
+        await db.clearFailedLogins(user.id);
         const token = signToken(user);
         setMediaSessionCookie(req, res, token);
 
         res.json({
             token,
-            user: {
-                id: user.id,
-                username: user.username,
-                email: user.email
-            }
+            user: formatAuthUserPayload(user)
         });
     } catch (err) {
         console.error("Login error:", err);
@@ -846,9 +1116,197 @@ app.post("/api/auth/login", async (req, res) => {
     }
 });
 
-app.post("/api/auth/logout", (req, res) => {
+app.post("/api/auth/forgot-password", authVerifyLimiter, async (req, res) => {
+    try {
+        const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+        if (!isValidEmail(email)) {
+            return res.status(400).json({ error: "Please enter a valid email address." });
+        }
+        if (!mailer.isEmailConfigured()) {
+            return res.status(503).json({ error: "Email delivery service is not configured on the server." });
+        }
+
+        const user = await db.findUserByEmail(email);
+        if (user) {
+            const latest = await db.getLatestVerificationCode(email, "password_reset");
+            if (latest && (Date.now() - new Date(latest.createdAt).getTime()) < 60 * 1000) {
+                return res.status(429).json({ error: "Please wait 60 seconds before requesting another reset code." });
+            }
+
+            const code = generateSixDigitCode();
+            await db.createVerificationCode({
+                userId: user.id,
+                email: user.email,
+                purpose: "password_reset",
+                codeHash: hashVerificationCode(user.email, "password_reset", code),
+                ttlMinutes: 10,
+                maxAttempts: 5
+            });
+            await mailer.sendVerificationCodeEmail({
+                to: user.email,
+                username: user.username,
+                code,
+                purpose: "password_reset",
+                expiresMinutes: 10
+            });
+        }
+
+        res.json({
+            ok: true,
+            message: "If an account exists for that email, a 6-digit password reset code has been sent."
+        });
+    } catch (err) {
+        console.error("Forgot password error:", err);
+        res.status(500).json({ error: "Failed to process password reset request." });
+    }
+});
+
+app.post("/api/auth/reset-password", authVerifyLimiter, async (req, res) => {
+    try {
+        const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+        const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+        const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+
+        if (!isValidEmail(email) || !/^\d{6}$/.test(code)) {
+            return res.status(400).json({ error: "Enter a valid email address and 6-digit reset code." });
+        }
+        if (newPassword.length < 8 || newPassword.length > 128) {
+            return res.status(400).json({ error: "New password must be between 8 and 128 characters." });
+        }
+
+        const user = await db.findUserByEmail(email);
+        if (!user) {
+            return res.status(400).json({ error: "Invalid or expired reset code." });
+        }
+
+        const record = await db.getLatestVerificationCode(email, "password_reset");
+        if (!record || record.consumedAt || new Date(record.expiresAt) <= new Date()) {
+            return res.status(400).json({ error: "Reset code expired or invalid. Please request a new code." });
+        }
+        if (Number(record.attempts) >= Number(record.maxAttempts)) {
+            return res.status(429).json({ error: "Too many incorrect attempts. Request a new reset code." });
+        }
+
+        const candidateHash = hashVerificationCode(email, "password_reset", code);
+        if (!timingSafeHexEquals(candidateHash, record.codeHash)) {
+            const updatedAttempt = await db.incrementVerificationAttempt(record.id);
+            const remaining = Math.max(0, Number(record.maxAttempts) - Number(updatedAttempt?.attempts || record.attempts + 1));
+            return res.status(remaining === 0 ? 429 : 400).json({
+                error: remaining === 0
+                    ? "Too many incorrect attempts. Request a new reset code."
+                    : `Invalid reset code (${remaining} attempt${remaining === 1 ? "" : "s"} left).`
+            });
+        }
+
+        await db.consumeVerificationCode(record.id);
+        const passwordHash = await bcrypt.hash(newPassword, 10);
+        const encryptedKeyBundle = req.body?.encryptedKeyBundle !== undefined
+            ? validateKeyBundle(req.body.encryptedKeyBundle)
+            : undefined;
+        let resetKeyIfProvided = null;
+        if (req.body?.rotateKey && isValidEcP256Jwk(req.body?.publicKeyJwk)) {
+            const cleanJwk = { kty: "EC", crv: "P-256", x: req.body.publicKeyJwk.x, y: req.body.publicKeyJwk.y };
+            resetKeyIfProvided = {
+                publicKeyJwk: JSON.stringify(cleanJwk),
+                keyFingerprint: computeKeyFingerprint(cleanJwk)
+            };
+        }
+
+        await db.updateUserPassword({
+            userId: user.id,
+            passwordHash,
+            encryptedKeyBundle,
+            resetKeyIfProvided
+        });
+
+        res.json({
+            ok: true,
+            message: "Password updated successfully. Sign in with your new password."
+        });
+    } catch (err) {
+        console.error("Reset password error:", err);
+        res.status(500).json({ error: "Failed to reset password." });
+    }
+});
+
+app.post("/api/auth/change-password", requireAuth, async (req, res) => {
+    try {
+        const currentPassword = typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
+        const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+
+        if (!currentPassword || currentPassword.length > 128) {
+            return res.status(400).json({ error: "Current password is required." });
+        }
+        if (newPassword.length < 8 || newPassword.length > 128) {
+            return res.status(400).json({ error: "New password must be between 8 and 128 characters." });
+        }
+
+        const passwordMatches = await bcrypt.compare(currentPassword, req.user.password_hash);
+        if (!passwordMatches) {
+            return res.status(401).json({ error: "Current password is incorrect." });
+        }
+
+        const encryptedKeyBundle = req.body?.encryptedKeyBundle !== undefined
+            ? validateKeyBundle(req.body.encryptedKeyBundle)
+            : undefined;
+        const passwordHash = await bcrypt.hash(newPassword, 10);
+        const updatedUser = await db.updateUserPassword({
+            userId: req.user.id,
+            passwordHash,
+            encryptedKeyBundle
+        });
+
+        if (req.jwtPayload?.jti && req.jwtPayload?.exp) {
+            await db.revokeTokenJti(req.jwtPayload.jti, req.user.id, new Date(req.jwtPayload.exp * 1000));
+        }
+
+        const token = signToken(updatedUser);
+        setMediaSessionCookie(req, res, token);
+
+        res.json({
+            ok: true,
+            token,
+            user: formatAuthUserPayload(updatedUser)
+        });
+    } catch (err) {
+        console.error("Change password error:", err);
+        res.status(500).json({ error: "Failed to change password." });
+    }
+});
+
+app.post("/api/auth/logout", async (req, res) => {
+    try {
+        const authHeader = req.headers.authorization || "";
+        const [scheme, headerToken] = authHeader.split(" ");
+        const token = (scheme === "Bearer" && headerToken) || parseCookies(req).vynk_token || "";
+        if (token) {
+            try {
+                const payload = jwt.verify(token, JWT_SECRET);
+                if (payload?.jti) {
+                    const expDate = payload.exp ? new Date(payload.exp * 1000) : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+                    await db.revokeTokenJti(payload.jti, payload.userId, expDate);
+                }
+            } catch {
+                // Ignore already expired/invalid token on logout
+            }
+        }
+    } catch {
+        // Non-blocking revocation error on logout
+    }
     clearMediaSessionCookie(req, res);
     res.json({ ok: true });
+});
+
+app.post("/api/auth/logout-all", requireAuth, async (req, res) => {
+    try {
+        await db.incrementTokenVersion(req.user.id);
+        io.in(`user:${req.user.id}`).disconnectSockets(true);
+        clearMediaSessionCookie(req, res);
+        res.json({ ok: true });
+    } catch (err) {
+        console.error("Logout all error:", err);
+        res.status(500).json({ error: "Failed to invalidate all sessions." });
+    }
 });
 
 app.get("/api/auth/me", requireAuth, (req, res) => {
@@ -856,11 +1314,7 @@ app.get("/api/auth/me", requireAuth, (req, res) => {
         setMediaSessionCookie(req, res, req.authToken);
     }
     res.json({
-        user: {
-            id: req.user.id,
-            username: req.user.username,
-            email: req.user.email
-        }
+        user: formatAuthUserPayload(req.user)
     });
 });
 
@@ -1016,6 +1470,9 @@ app.get("/api/conversations/:id/members", requireAuth, requireConversationMember
                 id: m.id,
                 username: m.username,
                 role: m.role,
+                publicKeyJwk: m.publicKeyJwk || null,
+                keyFingerprint: m.keyFingerprint || null,
+                keyVersion: Number(m.keyVersion) || 1,
                 online: isUserOnline(m.id)
             }))
         });
@@ -1061,6 +1518,9 @@ app.post("/api/conversations/:id/members", requireAuth, requireConversationMembe
                 id: m.id,
                 username: m.username,
                 role: m.role,
+                publicKeyJwk: m.publicKeyJwk || null,
+                keyFingerprint: m.keyFingerprint || null,
+                keyVersion: Number(m.keyVersion) || 1,
                 online: isUserOnline(m.id)
             }))
         });
@@ -1439,23 +1899,71 @@ app.put("/api/keys/public", requireAuth, async (req, res) => {
         const cleanJwk = { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y };
         const serialized = JSON.stringify(cleanJwk);
         const fingerprint = computeKeyFingerprint(cleanJwk);
+        const rotate = Boolean(req.body?.rotate);
 
-        const updated = await db.setUserPublicKey(req.user.id, serialized, fingerprint);
+        const updated = await db.setUserPublicKey(req.user.id, serialized, fingerprint, { rotate });
+        if (updated?.conflictPreserved) {
+            return res.status(409).json({
+                error: "An identity key is already registered for this account. Unlock it using your password or recovery key, or explicitly rotate keys.",
+                userId: updated.id,
+                publicKeyJwk: updated.publicKeyJwk,
+                keyFingerprint: updated.keyFingerprint,
+                keyVersion: updated.keyVersion
+            });
+        }
+
+        if (req.body?.encryptedKeyBundle) {
+            const validatedBundle = validateKeyBundle(req.body.encryptedKeyBundle);
+            if (validatedBundle) {
+                await db.setUserEncryptedKeyBundle(req.user.id, validatedBundle);
+            }
+        }
+
         const peerIds = await db.getPeerUserIdsForUser(req.user.id);
         emitToParticipants([req.user.id, ...peerIds], "keys_updated", {
             userId: req.user.id,
-            publicKeyJwk: serialized,
-            keyFingerprint: fingerprint
+            publicKeyJwk: updated.publicKeyJwk,
+            keyFingerprint: updated.keyFingerprint,
+            keyVersion: updated.keyVersion
         });
 
         res.json({
             userId: updated.id,
             publicKeyJwk: updated.publicKeyJwk,
-            keyFingerprint: updated.keyFingerprint
+            keyFingerprint: updated.keyFingerprint,
+            keyVersion: updated.keyVersion
         });
     } catch (err) {
         console.error("Publish public key error:", err);
         res.status(500).json({ error: "Failed to save public key." });
+    }
+});
+
+app.put("/api/keys/backup", requireAuth, async (req, res) => {
+    try {
+        const bundle = validateKeyBundle(req.body?.encryptedKeyBundle);
+        if (!bundle) {
+            return res.status(400).json({ error: "Invalid encrypted key backup bundle." });
+        }
+        await db.setUserEncryptedKeyBundle(req.user.id, bundle);
+        res.json({ ok: true });
+    } catch (err) {
+        console.error("Save key backup error:", err);
+        res.status(500).json({ error: "Failed to save key backup." });
+    }
+});
+
+app.put("/api/keys/recovery", requireAuth, async (req, res) => {
+    try {
+        const bundle = validateKeyBundle(req.body?.recoveryKeyBundle);
+        if (!bundle) {
+            return res.status(400).json({ error: "Invalid recovery key bundle." });
+        }
+        await db.setUserRecoveryKeyBundle(req.user.id, bundle);
+        res.json({ ok: true });
+    } catch (err) {
+        console.error("Save recovery key error:", err);
+        res.status(500).json({ error: "Failed to save recovery key." });
     }
 });
 
@@ -1475,7 +1983,8 @@ app.get("/api/users/:id/public-key", requireAuth, async (req, res) => {
             userId: record.id,
             username: record.username,
             publicKeyJwk: record.publicKeyJwk || null,
-            keyFingerprint: record.keyFingerprint || null
+            keyFingerprint: record.keyFingerprint || null,
+            keyVersion: Number(record.keyVersion) || 1
         });
     } catch (err) {
         console.error("Get public key error:", err);
@@ -1483,9 +1992,21 @@ app.get("/api/users/:id/public-key", requireAuth, async (req, res) => {
     }
 });
 
+app.get("/api/conversations/:id/key-history", requireAuth, requireConversationMember, async (req, res) => {
+    try {
+        const history = await db.getConversationMemberKeyHistories(req.conversationId);
+        res.json({ history });
+    } catch (err) {
+        console.error("Get conversation key history error:", err);
+        res.status(500).json({ error: "Failed to load conversation key history." });
+    }
+});
+
 app.post("/api/conversations/:id/keys", requireAuth, requireConversationMember, async (req, res) => {
     try {
         const entries = Array.isArray(req.body?.keys) ? req.body.keys : [];
+        const keyVersion = Math.max(1, Number(req.body?.keyVersion) || 1);
+        const onlyIfMissing = Boolean(req.body?.onlyIfMissing);
         if (entries.length === 0) {
             return res.status(400).json({ error: "No wrapped keys provided." });
         }
@@ -1511,8 +2032,12 @@ app.post("/api/conversations/:id/keys", requireAuth, requireConversationMember, 
             return res.status(400).json({ error: "No valid wrapped keys for conversation participants." });
         }
 
-        await db.upsertConversationKeys(req.conversationId, req.user.id, validEntries);
-        res.status(201).json({ ok: true, count: validEntries.length });
+        const result = await db.upsertConversationKeys(req.conversationId, req.user.id, validEntries, {
+            keyVersion,
+            senderPublicKeyJwk: req.user.publicKeyJwk || null,
+            onlyIfMissing
+        });
+        res.status(201).json({ ok: true, count: validEntries.length, ...result });
     } catch (err) {
         console.error("Save conversation keys error:", err);
         res.status(500).json({ error: "Failed to store conversation keys." });
@@ -1521,8 +2046,12 @@ app.post("/api/conversations/:id/keys", requireAuth, requireConversationMember, 
 
 app.get("/api/conversations/:id/keys/me", requireAuth, requireConversationMember, async (req, res) => {
     try {
-        const keyRow = await db.getConversationKeyForUser(req.conversationId, req.user.id);
-        res.json({ key: keyRow });
+        const versions = await db.getConversationKeyVersionsForUser(req.conversationId, req.user.id);
+        const requestedVersion = req.query?.version ? Number(req.query.version) : null;
+        const selected = requestedVersion
+            ? (versions.find(v => Number(v.keyVersion) === requestedVersion) || null)
+            : (versions[0] || null);
+        res.json({ key: selected, keys: versions });
     } catch (err) {
         console.error("Get conversation key error:", err);
         res.status(500).json({ error: "Failed to load conversation key." });
@@ -1712,9 +2241,18 @@ io.use(async (socket, next) => {
         }
 
         const payload = jwt.verify(token, JWT_SECRET);
+        if (payload.jti && await db.isTokenJtiRevoked(payload.jti)) {
+            return next(new Error("Session signed out."));
+        }
         const user = await db.findUserById(payload.userId);
         if (!user) {
             return next(new Error("User account not found."));
+        }
+        if (Number(payload.tokenVersion || 1) !== Number(user.tokenVersion || 1)) {
+            return next(new Error("Session invalidated."));
+        }
+        if (!user.emailVerified) {
+            return next(new Error("Email verification required."));
         }
 
         socket.data.user = {
@@ -2156,6 +2694,7 @@ async function runExpiredStatusCleanup() {
     try {
         const mediaUrls = await db.cleanupExpiredStatuses();
         mediaUrls.forEach(deleteUploadedFileByUrl);
+        await db.cleanupExpiredAuthArtifacts();
     } catch (err) {
         console.warn("Expired status cleanup warning:", err.message);
     }

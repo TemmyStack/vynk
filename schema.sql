@@ -7,6 +7,15 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     public_key_jwk TEXT,
     key_fingerprint VARCHAR(64),
+    key_version INTEGER NOT NULL DEFAULT 1,
+    encrypted_key_bundle TEXT,
+    recovery_key_bundle TEXT,
+    email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    email_verified_at TIMESTAMPTZ,
+    failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TIMESTAMPTZ,
+    token_version INTEGER NOT NULL DEFAULT 1,
+    password_changed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -16,8 +25,88 @@ ALTER TABLE users
 ALTER TABLE users
     ADD COLUMN IF NOT EXISTS key_fingerprint VARCHAR(64);
 
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS key_version INTEGER NOT NULL DEFAULT 1;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS encrypted_key_bundle TEXT;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS recovery_key_bundle TEXT;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS email_verified BOOLEAN;
+
+UPDATE users
+   SET email_verified = TRUE,
+       email_verified_at = COALESCE(email_verified_at, NOW())
+ WHERE email_verified IS NULL;
+
+ALTER TABLE users
+    ALTER COLUMN email_verified SET DEFAULT FALSE;
+
+ALTER TABLE users
+    ALTER COLUMN email_verified SET NOT NULL;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS failed_login_attempts INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ;
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
+
+CREATE TABLE IF NOT EXISTS user_key_history (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    key_version INTEGER NOT NULL,
+    public_key_jwk TEXT NOT NULL,
+    key_fingerprint VARCHAR(64) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, key_version)
+);
+
+INSERT INTO user_key_history (user_id, key_version, public_key_jwk, key_fingerprint)
+SELECT id, COALESCE(key_version, 1), public_key_jwk, key_fingerprint
+  FROM users
+ WHERE public_key_jwk IS NOT NULL
+   AND key_fingerprint IS NOT NULL
+ON CONFLICT (user_id, key_version) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS verification_codes (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    email VARCHAR(255) NOT NULL,
+    purpose VARCHAR(32) NOT NULL,
+    code_hash VARCHAR(64) NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_verification_codes_lookup
+    ON verification_codes (LOWER(email), purpose, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti VARCHAR(64) PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires
+    ON revoked_tokens (expires_at);
 
 CREATE TABLE IF NOT EXISTS conversations (
     id SERIAL PRIMARY KEY,
@@ -52,12 +141,36 @@ ALTER TABLE conversation_participants
 CREATE TABLE IF NOT EXISTS conversation_keys (
     conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    key_version INTEGER NOT NULL DEFAULT 1,
     sender_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    sender_public_key_jwk TEXT,
     encrypted_key TEXT NOT NULL,
     iv VARCHAR(64) NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (conversation_id, user_id)
+    PRIMARY KEY (conversation_id, user_id, key_version)
 );
+
+ALTER TABLE conversation_keys
+    ADD COLUMN IF NOT EXISTS key_version INTEGER NOT NULL DEFAULT 1;
+
+ALTER TABLE conversation_keys
+    ADD COLUMN IF NOT EXISTS sender_public_key_jwk TEXT;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.key_column_usage
+        WHERE table_schema = 'public'
+          AND table_name = 'conversation_keys'
+          AND constraint_name = 'conversation_keys_pkey'
+        GROUP BY constraint_name
+        HAVING COUNT(*) = 2
+    ) THEN
+        ALTER TABLE conversation_keys DROP CONSTRAINT conversation_keys_pkey;
+        ALTER TABLE conversation_keys ADD PRIMARY KEY (conversation_id, user_id, key_version);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS messages (
     id SERIAL PRIMARY KEY,

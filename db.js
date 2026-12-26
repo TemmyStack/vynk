@@ -35,7 +35,7 @@ function getPool() {
     const poolConfig = {
         connectionString,
         max: Number(process.env.PG_POOL_MAX) || (IS_SERVERLESS ? 5 : 20),
-        idleTimeoutMillis: 30000,
+        idleTimeoutMillis: 15000,
         connectionTimeoutMillis: 25000,
         keepAlive: true,
         keepAliveInitialDelayMillis: 10000
@@ -50,8 +50,24 @@ function getPool() {
     return _pool;
 }
 
+function isTransientConnectionError(err) {
+    if (!err) return false;
+    const codes = new Set(["ECONNRESET", "EPIPE", "ETIMEDOUT", "57P01", "57P02", "57P03"]);
+    if (codes.has(err.code)) return true;
+    return /Connection terminated|ECONNRESET|socket hang up|read ETIMEDOUT/i.test(String(err.message || ""));
+}
+
 const pool = {
-    query: (...args) => getPool().query(...args),
+    async query(...args) {
+        try {
+            return await getPool().query(...args);
+        } catch (err) {
+            if (isTransientConnectionError(err)) {
+                return await getPool().query(...args);
+            }
+            throw err;
+        }
+    },
     connect: (...args) => getPool().connect(...args),
     end: () => (_pool ? _pool.end() : Promise.resolve())
 };
@@ -69,19 +85,117 @@ async function initDatabase() {
     return _initPromise;
 }
 
-async function createUser({ username, email, passwordHash }) {
+async function createUser({
+    username,
+    email,
+    passwordHash,
+    publicKeyJwk = null,
+    keyFingerprint = null,
+    encryptedKeyBundle = null,
+    emailVerified = false
+}) {
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+        const result = await client.query(
+            `INSERT INTO users (
+                 username,
+                 email,
+                 password_hash,
+                 public_key_jwk,
+                 key_fingerprint,
+                 key_version,
+                 encrypted_key_bundle,
+                 email_verified,
+                 email_verified_at
+             )
+             VALUES ($1, $2, $3, $4, $5, 1, $6, $7, CASE WHEN $7 THEN NOW() ELSE NULL END)
+             RETURNING
+                 id,
+                 username,
+                 email,
+                 public_key_jwk AS "publicKeyJwk",
+                 key_fingerprint AS "keyFingerprint",
+                 key_version AS "keyVersion",
+                 encrypted_key_bundle AS "encryptedKeyBundle",
+                 recovery_key_bundle AS "recoveryKeyBundle",
+                 email_verified AS "emailVerified",
+                 token_version AS "tokenVersion",
+                 created_at`,
+            [username, email, passwordHash, publicKeyJwk, keyFingerprint, encryptedKeyBundle, Boolean(emailVerified)]
+        );
+        const user = result.rows[0];
+        if (publicKeyJwk && keyFingerprint) {
+            await client.query(
+                `INSERT INTO user_key_history (user_id, key_version, public_key_jwk, key_fingerprint)
+                 VALUES ($1, 1, $2, $3)
+                 ON CONFLICT (user_id, key_version) DO NOTHING`,
+                [user.id, publicKeyJwk, keyFingerprint]
+            );
+        }
+        await client.query("COMMIT");
+        return user;
+    } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+async function findUserByEmail(email) {
     const result = await pool.query(
-        `INSERT INTO users (username, email, password_hash)
-         VALUES ($1, $2, $3)
-         RETURNING id, username, email, public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint", created_at`,
-        [username, email, passwordHash]
+        `SELECT
+             id,
+             username,
+             email,
+             password_hash,
+             public_key_jwk AS "publicKeyJwk",
+             key_fingerprint AS "keyFingerprint",
+             key_version AS "keyVersion",
+             encrypted_key_bundle AS "encryptedKeyBundle",
+             recovery_key_bundle AS "recoveryKeyBundle",
+             email_verified AS "emailVerified",
+             failed_login_attempts AS "failedLoginAttempts",
+             locked_until AS "lockedUntil",
+             token_version AS "tokenVersion",
+             created_at
+         FROM users
+         WHERE LOWER(email) = LOWER($1)
+         LIMIT 1`,
+        [email]
     );
-    return result.rows[0];
+    return result.rows[0] || null;
+}
+
+async function findUserByUsername(username) {
+    const result = await pool.query(
+        `SELECT id, username, email, email_verified AS "emailVerified"
+         FROM users
+         WHERE LOWER(username) = LOWER($1)
+         LIMIT 1`,
+        [username]
+    );
+    return result.rows[0] || null;
 }
 
 async function findUserByIdentifier(identifier) {
     const result = await pool.query(
-        `SELECT id, username, email, password_hash, public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint", created_at
+        `SELECT
+             id,
+             username,
+             email,
+             password_hash,
+             public_key_jwk AS "publicKeyJwk",
+             key_fingerprint AS "keyFingerprint",
+             key_version AS "keyVersion",
+             encrypted_key_bundle AS "encryptedKeyBundle",
+             recovery_key_bundle AS "recoveryKeyBundle",
+             email_verified AS "emailVerified",
+             failed_login_attempts AS "failedLoginAttempts",
+             locked_until AS "lockedUntil",
+             token_version AS "tokenVersion",
+             created_at
          FROM users
          WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($1)
          LIMIT 1`,
@@ -92,7 +206,19 @@ async function findUserByIdentifier(identifier) {
 
 async function findUserById(userId) {
     const result = await pool.query(
-        `SELECT id, username, email, public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint", created_at
+        `SELECT
+             id,
+             username,
+             email,
+             password_hash,
+             public_key_jwk AS "publicKeyJwk",
+             key_fingerprint AS "keyFingerprint",
+             key_version AS "keyVersion",
+             encrypted_key_bundle AS "encryptedKeyBundle",
+             recovery_key_bundle AS "recoveryKeyBundle",
+             email_verified AS "emailVerified",
+             token_version AS "tokenVersion",
+             created_at
          FROM users
          WHERE id = $1
          LIMIT 1`,
@@ -101,20 +227,110 @@ async function findUserById(userId) {
     return result.rows[0] || null;
 }
 
-async function setUserPublicKey(userId, publicKeyJwk, keyFingerprint) {
-    const result = await pool.query(
+async function setUserPublicKey(userId, publicKeyJwk, keyFingerprint, { rotate = false } = {}) {
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+        const curRes = await client.query(
+            `SELECT public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint", key_version AS "keyVersion"
+             FROM users WHERE id = $1 FOR UPDATE`,
+            [userId]
+        );
+        const cur = curRes.rows[0];
+        if (!cur) {
+            await client.query("ROLLBACK");
+            return null;
+        }
+
+        let nextVersion = cur.keyVersion || 1;
+        if (cur.keyFingerprint && cur.keyFingerprint === keyFingerprint) {
+            await client.query(
+                `INSERT INTO user_key_history (user_id, key_version, public_key_jwk, key_fingerprint)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (user_id, key_version) DO NOTHING`,
+                [userId, nextVersion, publicKeyJwk, keyFingerprint]
+            );
+            await client.query("COMMIT");
+            return {
+                id: userId,
+                publicKeyJwk: cur.publicKeyJwk,
+                keyFingerprint: cur.keyFingerprint,
+                keyVersion: nextVersion
+            };
+        }
+
+        if (cur.publicKeyJwk && !rotate) {
+            // Preserve existing identity key unless rotation is explicitly requested
+            await client.query("COMMIT");
+            return {
+                id: userId,
+                publicKeyJwk: cur.publicKeyJwk,
+                keyFingerprint: cur.keyFingerprint,
+                keyVersion: nextVersion,
+                conflictPreserved: true
+            };
+        }
+
+        if (cur.publicKeyJwk && rotate) {
+            nextVersion = (cur.keyVersion || 1) + 1;
+        }
+
+        const updated = await client.query(
+            `UPDATE users
+             SET public_key_jwk = $2, key_fingerprint = $3, key_version = $4
+             WHERE id = $1
+             RETURNING id, username, public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint", key_version AS "keyVersion"`,
+            [userId, publicKeyJwk, keyFingerprint, nextVersion]
+        );
+        await client.query(
+            `INSERT INTO user_key_history (user_id, key_version, public_key_jwk, key_fingerprint)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (user_id, key_version)
+             DO UPDATE SET public_key_jwk = EXCLUDED.public_key_jwk, key_fingerprint = EXCLUDED.key_fingerprint`,
+            [userId, nextVersion, publicKeyJwk, keyFingerprint]
+        );
+        await client.query("COMMIT");
+        return updated.rows[0] || null;
+    } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+async function setUserEncryptedKeyBundle(userId, encryptedKeyBundle) {
+    await pool.query(
         `UPDATE users
-         SET public_key_jwk = $2, key_fingerprint = $3
-         WHERE id = $1
-         RETURNING id, username, public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint"`,
-        [userId, publicKeyJwk, keyFingerprint]
+         SET encrypted_key_bundle = $2
+         WHERE id = $1`,
+        [userId, encryptedKeyBundle]
     );
-    return result.rows[0] || null;
+}
+
+async function setUserRecoveryKeyBundle(userId, recoveryKeyBundle) {
+    await pool.query(
+        `UPDATE users
+         SET recovery_key_bundle = $2
+         WHERE id = $1`,
+        [userId, recoveryKeyBundle]
+    );
+}
+
+async function getUserKeyHistory(userId) {
+    const result = await pool.query(
+        `SELECT key_version AS "keyVersion", public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint", created_at AS "createdAt"
+         FROM user_key_history
+         WHERE user_id = $1
+         ORDER BY key_version ASC`,
+        [userId]
+    );
+    return result.rows;
 }
 
 async function getUserPublicKey(userId) {
     const result = await pool.query(
-        `SELECT id, username, public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint"
+        `SELECT id, username, public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint", key_version AS "keyVersion"
          FROM users
          WHERE id = $1
          LIMIT 1`,
@@ -130,7 +346,7 @@ async function findUsersByIds(userIds) {
     const result = await pool.query(
         `SELECT id, username
          FROM users
-         WHERE id = ANY($1::int[])`,
+         WHERE id = ANY($1::int[]) AND email_verified = TRUE`,
         [userIds]
     );
     return result.rows;
@@ -138,9 +354,9 @@ async function findUsersByIds(userIds) {
 
 async function listOtherUsers(currentUserId) {
     const result = await pool.query(
-        `SELECT id, username, public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint", created_at
+        `SELECT id, username, public_key_jwk AS "publicKeyJwk", key_fingerprint AS "keyFingerprint", key_version AS "keyVersion", created_at
          FROM users
-         WHERE id <> $1
+         WHERE id <> $1 AND email_verified = TRUE
          ORDER BY LOWER(username) ASC`,
         [currentUserId]
     );
@@ -245,6 +461,7 @@ async function getUserConversations(userId) {
              other_user.username AS "partnerName",
              other_user.public_key_jwk AS "partnerPublicKeyJwk",
              other_user.key_fingerprint AS "partnerKeyFingerprint",
+             other_user.key_version AS "partnerKeyVersion",
              COALESCE(
                  (
                      SELECT MAX(cp_other.last_read_message_id)
@@ -261,7 +478,8 @@ async function getUserConversations(userId) {
                          'username', u.username,
                          'role', cp.role,
                          'publicKeyJwk', u.public_key_jwk,
-                         'keyFingerprint', u.key_fingerprint
+                         'keyFingerprint', u.key_fingerprint,
+                         'keyVersion', u.key_version
                      )
                      ORDER BY CASE WHEN cp.role = 'admin' THEN 0 ELSE 1 END, LOWER(u.username)
                  )
@@ -271,6 +489,7 @@ async function getUserConversations(userId) {
              ) AS "members",
              last_msg.body AS "lastMessage",
              last_msg.is_encrypted AS "lastIsEncrypted",
+             last_msg.encrypted_payload AS "lastEncryptedPayload",
              last_msg.message_type AS "lastMessageType",
              last_msg.file_name AS "lastFileName",
              last_msg.is_deleted AS "lastIsDeleted",
@@ -280,7 +499,7 @@ async function getUserConversations(userId) {
          JOIN conversation_participants self_part
            ON self_part.conversation_id = c.id AND self_part.user_id = $1
          LEFT JOIN LATERAL (
-             SELECT u.id, u.username, u.public_key_jwk, u.key_fingerprint
+             SELECT u.id, u.username, u.public_key_jwk, u.key_fingerprint, u.key_version
              FROM conversation_participants cp
              JOIN users u ON u.id = cp.user_id
              WHERE c.is_group = FALSE
@@ -289,7 +508,7 @@ async function getUserConversations(userId) {
              LIMIT 1
          ) other_user ON TRUE
          LEFT JOIN LATERAL (
-             SELECT m.body, m.is_encrypted, m.message_type, m.file_name, m.is_deleted, m.created_at, su.username AS sender_username
+             SELECT m.body, m.is_encrypted, m.encrypted_payload, m.message_type, m.file_name, m.is_deleted, m.created_at, su.username AS sender_username
              FROM messages m
              JOIN users su ON su.id = m.sender_id
              WHERE m.conversation_id = c.id
@@ -319,7 +538,7 @@ async function getConversationById(conversationId) {
 
 async function getConversationMembers(conversationId) {
     const result = await pool.query(
-        `SELECT u.id, u.username, u.public_key_jwk AS "publicKeyJwk", u.key_fingerprint AS "keyFingerprint", cp.role, cp.joined_at AS "joinedAt"
+        `SELECT u.id, u.username, u.public_key_jwk AS "publicKeyJwk", u.key_fingerprint AS "keyFingerprint", u.key_version AS "keyVersion", cp.role, cp.joined_at AS "joinedAt"
          FROM conversation_participants cp
          JOIN users u ON u.id = cp.user_id
          WHERE cp.conversation_id = $1
@@ -376,23 +595,39 @@ async function markConversationRead(conversationId, userId) {
     return maxId;
 }
 
-async function upsertConversationKeys(conversationId, senderId, entries) {
+async function upsertConversationKeys(conversationId, senderId, entries, { keyVersion = 1, senderPublicKeyJwk = null, onlyIfMissing = false } = {}) {
     const client = await pool.connect();
     try {
         await client.query("BEGIN");
+        const senderRes = await client.query(`SELECT public_key_jwk FROM users WHERE id = $1 LIMIT 1`, [senderId]);
+        const resolvedSenderJwk = senderPublicKeyJwk || senderRes.rows[0]?.public_key_jwk || null;
+
+        if (onlyIfMissing) {
+            const existing = await client.query(
+                `SELECT 1 FROM conversation_keys WHERE conversation_id = $1 AND key_version = $2 LIMIT 1`,
+                [conversationId, keyVersion]
+            );
+            if (existing.rowCount > 0) {
+                await client.query("COMMIT");
+                return { created: false, keyVersion };
+            }
+        }
+
         for (const entry of entries) {
             await client.query(
-                `INSERT INTO conversation_keys (conversation_id, user_id, sender_id, encrypted_key, iv)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (conversation_id, user_id)
+                `INSERT INTO conversation_keys (conversation_id, user_id, key_version, sender_id, sender_public_key_jwk, encrypted_key, iv)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (conversation_id, user_id, key_version)
                  DO UPDATE SET sender_id = EXCLUDED.sender_id,
+                               sender_public_key_jwk = EXCLUDED.sender_public_key_jwk,
                                encrypted_key = EXCLUDED.encrypted_key,
                                iv = EXCLUDED.iv,
                                created_at = NOW()`,
-                [conversationId, entry.userId, senderId, entry.encryptedKey, entry.iv]
+                [conversationId, entry.userId, keyVersion, senderId, resolvedSenderJwk, entry.encryptedKey, entry.iv]
             );
         }
         await client.query("COMMIT");
+        return { created: true, keyVersion };
     } catch (err) {
         await client.query("ROLLBACK");
         throw err;
@@ -401,22 +636,57 @@ async function upsertConversationKeys(conversationId, senderId, entries) {
     }
 }
 
-async function getConversationKeyForUser(conversationId, userId) {
+async function getConversationKeyForUser(conversationId, userId, keyVersion = null) {
+    const versionClause = keyVersion ? `AND ck.key_version = $3` : "";
+    const params = keyVersion ? [conversationId, userId, Number(keyVersion)] : [conversationId, userId];
     const result = await pool.query(
         `SELECT
              ck.conversation_id AS "conversationId",
              ck.user_id AS "userId",
+             ck.key_version AS "keyVersion",
              ck.sender_id AS "senderId",
-             u.public_key_jwk AS "senderPublicKeyJwk",
+             COALESCE(ck.sender_public_key_jwk, u.public_key_jwk) AS "senderPublicKeyJwk",
+             ck.encrypted_key AS "encryptedKey",
+             ck.iv
+         FROM conversation_keys ck
+         LEFT JOIN users u ON u.id = ck.sender_id
+         WHERE ck.conversation_id = $1 AND ck.user_id = $2 ${versionClause}
+         ORDER BY ck.key_version DESC
+         LIMIT 1`,
+        params
+    );
+    return result.rows[0] || null;
+}
+
+async function getConversationKeyVersionsForUser(conversationId, userId) {
+    const result = await pool.query(
+        `SELECT
+             ck.conversation_id AS "conversationId",
+             ck.user_id AS "userId",
+             ck.key_version AS "keyVersion",
+             ck.sender_id AS "senderId",
+             COALESCE(ck.sender_public_key_jwk, u.public_key_jwk) AS "senderPublicKeyJwk",
              ck.encrypted_key AS "encryptedKey",
              ck.iv
          FROM conversation_keys ck
          LEFT JOIN users u ON u.id = ck.sender_id
          WHERE ck.conversation_id = $1 AND ck.user_id = $2
-         LIMIT 1`,
+         ORDER BY ck.key_version DESC`,
         [conversationId, userId]
     );
-    return result.rows[0] || null;
+    return result.rows;
+}
+
+async function getConversationMemberKeyHistories(conversationId) {
+    const result = await pool.query(
+        `SELECT kh.user_id AS "userId", kh.key_version AS "keyVersion", kh.public_key_jwk AS "publicKeyJwk", kh.key_fingerprint AS "keyFingerprint"
+         FROM conversation_participants cp
+         JOIN user_key_history kh ON kh.user_id = cp.user_id
+         WHERE cp.conversation_id = $1
+         ORDER BY kh.user_id ASC, kh.key_version ASC`,
+        [conversationId]
+    );
+    return result.rows;
 }
 
 async function isUserInConversation(conversationId, userId) {
@@ -912,14 +1182,213 @@ async function markMissedCallsSeen(userId) {
     );
 }
 
+async function recordFailedLogin(userId, maxAttempts = 5, lockMinutes = 15) {
+    const result = await pool.query(
+        `UPDATE users
+         SET failed_login_attempts = failed_login_attempts + 1,
+             locked_until = CASE
+                 WHEN failed_login_attempts + 1 >= $2 THEN NOW() + ($3 * INTERVAL '1 minute')
+                 ELSE locked_until
+             END
+         WHERE id = $1
+         RETURNING failed_login_attempts AS "failedAttempts", locked_until AS "lockedUntil"`,
+        [userId, maxAttempts, lockMinutes]
+    );
+    return result.rows[0] || null;
+}
+
+async function clearFailedLogins(userId) {
+    await pool.query(
+        `UPDATE users
+         SET failed_login_attempts = 0, locked_until = NULL
+         WHERE id = $1`,
+        [userId]
+    );
+}
+
+async function getLatestVerificationCode(email, purpose) {
+    const result = await pool.query(
+        `SELECT id, user_id AS "userId", email, purpose, code_hash AS "codeHash", attempts, max_attempts AS "maxAttempts", expires_at AS "expiresAt", consumed_at AS "consumedAt", created_at AS "createdAt"
+         FROM verification_codes
+         WHERE LOWER(email) = LOWER($1) AND purpose = $2
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+        [email, purpose]
+    );
+    return result.rows[0] || null;
+}
+
+async function createVerificationCode({ userId, email, purpose, codeHash, ttlMinutes = 10, maxAttempts = 5 }) {
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+        await client.query(
+            `UPDATE verification_codes
+             SET consumed_at = NOW()
+             WHERE LOWER(email) = LOWER($1) AND purpose = $2 AND consumed_at IS NULL`,
+            [email, purpose]
+        );
+        const result = await client.query(
+            `INSERT INTO verification_codes (user_id, email, purpose, code_hash, max_attempts, expires_at)
+             VALUES ($1, $2, $3, $4, $5, NOW() + ($6 * INTERVAL '1 minute'))
+             RETURNING id, expires_at AS "expiresAt", created_at AS "createdAt"`,
+            [userId || null, email.toLowerCase(), purpose, codeHash, maxAttempts, ttlMinutes]
+        );
+        await client.query("COMMIT");
+        return result.rows[0];
+    } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+async function incrementVerificationAttempt(codeId) {
+    const result = await pool.query(
+        `UPDATE verification_codes
+         SET attempts = attempts + 1,
+             consumed_at = CASE WHEN attempts + 1 >= max_attempts THEN NOW() ELSE consumed_at END
+         WHERE id = $1
+         RETURNING attempts, max_attempts AS "maxAttempts", consumed_at AS "consumedAt"`,
+        [codeId]
+    );
+    return result.rows[0] || null;
+}
+
+async function consumeVerificationCode(codeId) {
+    await pool.query(
+        `UPDATE verification_codes SET consumed_at = NOW() WHERE id = $1`,
+        [codeId]
+    );
+}
+
+async function markUserEmailVerified(userId) {
+    const result = await pool.query(
+        `UPDATE users
+         SET email_verified = TRUE,
+             email_verified_at = COALESCE(email_verified_at, NOW()),
+             failed_login_attempts = 0,
+             locked_until = NULL
+         WHERE id = $1
+         RETURNING
+             id, username, email,
+             public_key_jwk AS "publicKeyJwk",
+             key_fingerprint AS "keyFingerprint",
+             key_version AS "keyVersion",
+             encrypted_key_bundle AS "encryptedKeyBundle",
+             recovery_key_bundle AS "recoveryKeyBundle",
+             email_verified AS "emailVerified",
+             token_version AS "tokenVersion"`,
+        [userId]
+    );
+    return result.rows[0] || null;
+}
+
+async function updateUserPassword({ userId, passwordHash, encryptedKeyBundle = undefined, resetKeyIfProvided = null }) {
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+        const setParts = [
+            "password_hash = $2",
+            "token_version = token_version + 1",
+            "failed_login_attempts = 0",
+            "locked_until = NULL",
+            "password_changed_at = NOW()",
+            "email_verified = TRUE",
+            "email_verified_at = COALESCE(email_verified_at, NOW())"
+        ];
+        const params = [userId, passwordHash];
+        if (encryptedKeyBundle !== undefined) {
+            params.push(encryptedKeyBundle);
+            setParts.push(`encrypted_key_bundle = $${params.length}`);
+        }
+        if (resetKeyIfProvided && resetKeyIfProvided.publicKeyJwk && resetKeyIfProvided.keyFingerprint) {
+            const cur = await client.query(`SELECT key_version FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+            const nextVer = (cur.rows[0]?.key_version || 1) + 1;
+            params.push(resetKeyIfProvided.publicKeyJwk, resetKeyIfProvided.keyFingerprint, nextVer);
+            setParts.push(`public_key_jwk = $${params.length - 2}`, `key_fingerprint = $${params.length - 1}`, `key_version = $${params.length}`);
+            await client.query(
+                `INSERT INTO user_key_history (user_id, key_version, public_key_jwk, key_fingerprint)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (user_id, key_version) DO NOTHING`,
+                [userId, nextVer, resetKeyIfProvided.publicKeyJwk, resetKeyIfProvided.keyFingerprint]
+            );
+        }
+
+        const result = await client.query(
+            `UPDATE users
+             SET ${setParts.join(", ")}
+             WHERE id = $1
+             RETURNING
+                 id, username, email,
+                 public_key_jwk AS "publicKeyJwk",
+                 key_fingerprint AS "keyFingerprint",
+                 key_version AS "keyVersion",
+                 encrypted_key_bundle AS "encryptedKeyBundle",
+                 recovery_key_bundle AS "recoveryKeyBundle",
+                 email_verified AS "emailVerified",
+                 token_version AS "tokenVersion"`,
+            params
+        );
+        await client.query("COMMIT");
+        return result.rows[0] || null;
+    } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+async function incrementTokenVersion(userId) {
+    const result = await pool.query(
+        `UPDATE users
+         SET token_version = token_version + 1
+         WHERE id = $1
+         RETURNING token_version AS "tokenVersion"`,
+        [userId]
+    );
+    return result.rows[0]?.tokenVersion || null;
+}
+
+async function revokeTokenJti(jti, userId, expiresAt) {
+    if (!jti) return;
+    await pool.query(
+        `INSERT INTO revoked_tokens (jti, user_id, expires_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (jti) DO NOTHING`,
+        [jti, userId || null, expiresAt || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)]
+    );
+}
+
+async function isTokenJtiRevoked(jti) {
+    if (!jti) return false;
+    const result = await pool.query(
+        `SELECT 1 FROM revoked_tokens WHERE jti = $1 AND expires_at > NOW() LIMIT 1`,
+        [jti]
+    );
+    return result.rowCount > 0;
+}
+
+async function cleanupExpiredAuthArtifacts() {
+    await pool.query(`DELETE FROM revoked_tokens WHERE expires_at <= NOW()`);
+    await pool.query(`DELETE FROM verification_codes WHERE expires_at < NOW() - INTERVAL '1 day'`);
+}
+
 module.exports = {
     pool,
     isDatabaseConfigured,
     initDatabase,
     createUser,
+    findUserByEmail,
+    findUserByUsername,
     findUserByIdentifier,
     findUserById,
     setUserPublicKey,
+    setUserEncryptedKeyBundle,
+    setUserRecoveryKeyBundle,
+    getUserKeyHistory,
     getUserPublicKey,
     findUsersByIds,
     listOtherUsers,
@@ -934,6 +1403,8 @@ module.exports = {
     markConversationRead,
     upsertConversationKeys,
     getConversationKeyForUser,
+    getConversationKeyVersionsForUser,
+    getConversationMemberKeyHistories,
     isUserInConversation,
     getConversationParticipantIds,
     getConversationMemberRole,
@@ -959,5 +1430,17 @@ module.exports = {
     deleteUploadedBlob,
     createCallLog,
     getUnseenMissedCalls,
-    markMissedCallsSeen
+    markMissedCallsSeen,
+    recordFailedLogin,
+    clearFailedLogins,
+    getLatestVerificationCode,
+    createVerificationCode,
+    incrementVerificationAttempt,
+    consumeVerificationCode,
+    markUserEmailVerified,
+    updateUserPassword,
+    incrementTokenVersion,
+    revokeTokenJti,
+    isTokenJtiRevoked,
+    cleanupExpiredAuthArtifacts
 };
